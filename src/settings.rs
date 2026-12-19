@@ -14,10 +14,13 @@ pub struct Settings {
 }
 impl Settings {
     pub fn load() -> Result<Self, String> {
-        let dir = PathBuf::from(
-            std::env::var_os("APPDATA").ok_or(crate::i18n::text("appdata-is-unavailable"))?,
-        )
-        .join("WindowsVirtualDesktopHelper");
+        let dir = crate::platform::data_dir()?;
+        let result = Self::load_from_dir(dir, std::env::args().skip(1))?;
+        crate::i18n::configure(result.get("general.language"));
+        result.validate()?;
+        Ok(result)
+    }
+    fn load_from_dir(dir: PathBuf, args: impl Iterator<Item = String>) -> Result<Self, String> {
         let mut result = Self {
             config: BTreeMap::new(),
             arguments: BTreeMap::new(),
@@ -40,9 +43,7 @@ impl Settings {
                 )?);
             }
         }
-        result.arguments = arguments(std::env::args().skip(1))?;
-        crate::i18n::configure(result.get("general.language"));
-        result.validate()?;
+        result.arguments = arguments(args)?;
         Ok(result)
     }
     pub fn get(&self, key: &str) -> &str {
@@ -516,5 +517,32 @@ mod tests {
         assert_eq!(s.config["theme.overlay.width"], "480");
         assert_eq!(s.config["theme.overlay.height"], "128");
         assert!(s.validate().is_ok());
+    }
+    #[test]
+    fn loads_and_saves_configs_in_data_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "wvdh-data-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data = root.join("Data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("00-base.config"), "general.theme: \"light\"\n").unwrap();
+        fs::write(
+            data.join("WindowsVirtualDesktopHelper.exe.config"),
+            "general.theme: \"dark\"\n",
+        )
+        .unwrap();
+        let mut s = Settings::load_from_dir(data.clone(), std::iter::empty()).unwrap();
+        assert_eq!(s.path, data.join("WindowsVirtualDesktopHelper.exe.config"));
+        assert_eq!(s.get("general.theme"), "dark");
+        s.set("general.theme", "light");
+        s.save().unwrap();
+        let saved = fs::read_to_string(&s.path).unwrap();
+        assert_eq!(parse(&saved).unwrap()["general.theme"], "light");
+        fs::remove_dir_all(root).unwrap();
     }
 }

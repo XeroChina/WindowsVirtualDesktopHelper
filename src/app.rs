@@ -289,6 +289,7 @@ impl App {
             5 => self.reconnect(),
             6 => {
                 if let Some(p) = self.settings.path.parent() {
+                    let _ = std::fs::create_dir_all(p);
                     ui::open_url(self.hwnd, &p.to_string_lossy());
                 }
             }

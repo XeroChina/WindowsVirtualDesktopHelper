@@ -8,6 +8,7 @@
 * Optionally show the desktop initial in uppercase in the tray.
 * Tray tooltips show the desktop name and number first, followed by the icon’s role, without repeating the app name.
 * The always-visible desktop name fades out completely while the mouse pointer is over it, so it never covers what you’re working on. Turned on by default and can be switched off in Settings.
+* Store portable settings, logs, and custom translations in a Data subfolder beside the executable.
 
 ## Changes
 * Add `it`, `ja` and `ko` Fluent catalogs (all 234 messages), declare them as MSIX resource languages, and support them in the screenshot script. Regional variants such as `it-CH`, `ja-JP` and `ko-KR` resolve to them.
@@ -18,6 +19,7 @@
 * Add editable Microsoft Store listing text for all six supported languages and document CSV imports that reuse existing screenshots and artwork.
 * Document WinGet installation through the Microsoft Store below Scoop in the README, and mark the custom WinGet community package submission as abandoned in favor of the Store channel.
 * Add `feature.showDesktopStatusOverlay.fadeOnHover` (default `true`). The click-through status overlay polls the pointer every 50 ms and fades to zero opacity while hovered; a label recreated under the pointer starts hidden.
+* Resolve user data through `platform::data_dir()`: unpackaged builds use `<exe_dir>\Data` for `.config` files, `app.log` / `app.previous.log`, and external `.ftl` catalogs; packaged MSIX builds continue using `%APPDATA%\WindowsVirtualDesktopHelper`.
 
 ## Fixes
 * Smooth uneven edges on tray numbers, initials, and arrows at Windows display scaling levels.

@@ -148,8 +148,8 @@ pub(super) fn installed() -> Vec<Catalog> {
             directories.push(directory.to_path_buf());
         }
     }
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        directories.push(PathBuf::from(appdata).join("WindowsVirtualDesktopHelper"));
+    if let Ok(data) = crate::platform::data_dir() {
+        directories.push(data);
     }
     let (catalogs, diagnostics) = discover(&directories);
     for diagnostic in diagnostics {

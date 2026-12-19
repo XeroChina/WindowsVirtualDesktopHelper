@@ -141,7 +141,7 @@ If Explorer restarts or its desktop service is temporarily unavailable, the help
 
 ### Config File
 
-This is located in ``%appdata%\WindowsVirtualDesktopHelper`` (for example ``C:\Users\<USER>\AppData\Roaming\WindowsVirtualDesktopHelper``)
+Portable builds store `.config` files (and logs) in the `Data` subfolder beside the executable. Packaged Microsoft Store (MSIX) builds use ``%appdata%\WindowsVirtualDesktopHelper`` (for example ``C:\Users\<USER>\AppData\Roaming\WindowsVirtualDesktopHelper``)
 as a ``.config`` file, and can be edited with any text editor.
 
 Note: configuration lines that start with ``#`` are comments and ignored by the configuration system.
