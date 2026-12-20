@@ -16,6 +16,11 @@ use windows_sys::{
 };
 const IID_APPLICATION_VIEW_COLLECTION: u128 = 0x1841c6d74f9d42c0af418747538f10e5;
 const GET_VIEW_FOR_HWND_SLOT: usize = 6;
+const CLSID_VIRTUAL_DESKTOP_PINNED_APPS: u128 = 0xb5a399e71c8746b888e9fc5747b171bd;
+const IID_VIRTUAL_DESKTOP_PINNED_APPS: u128 = 0x4ce815831e4c4632a62107a53543148f;
+const IS_VIEW_PINNED_SLOT: usize = 6;
+const PIN_VIEW_SLOT: usize = 7;
+const UNPIN_VIEW_SLOT: usize = 8;
 type Ptr = *mut c_void;
 pub struct Profile {
     pub name: &'static str,
@@ -143,6 +148,7 @@ pub struct DesktopManager {
     manager: Com,
     public: Option<Com>,
     views: Option<Com>,
+    pinned: Option<Com>,
     profile: &'static Profile,
 }
 impl DesktopManager {
@@ -186,6 +192,7 @@ impl DesktopManager {
                         manager: Com::new(manager)?,
                         public: None,
                         views: None,
+                        pinned: None,
                         profile,
                     };
                     if result.snapshot().is_ok() {
@@ -207,6 +214,21 @@ impl DesktopManager {
                         } else {
                             super::log(
                                 "IApplicationViewCollection unavailable; moving windows disabled",
+                            );
+                        }
+                        let mut pinned = std::ptr::null_mut();
+                        let pinned_clsid = GUID::from_u128(CLSID_VIRTUAL_DESKTOP_PINNED_APPS);
+                        let pinned_iid = GUID::from_u128(IID_VIRTUAL_DESKTOP_PINNED_APPS);
+                        let mut hr = query(shell.0, &pinned_clsid, &pinned_iid, &mut pinned);
+                        if hr < 0 || pinned.is_null() {
+                            pinned = std::ptr::null_mut();
+                            hr = query(shell.0, &pinned_iid, &pinned_iid, &mut pinned);
+                        }
+                        if hr >= 0 && !pinned.is_null() {
+                            result.pinned = Com::new(pinned).ok();
+                        } else {
+                            super::log(
+                                "IVirtualDesktopPinnedApps unavailable; pinning windows disabled",
                             );
                         }
                         super::log(&format!(
@@ -348,15 +370,11 @@ impl DesktopManager {
             check(hr)
         }
     }
-    pub fn move_window_to_desktop(&self, hwnd: HWND, index: usize) -> Result<(), String> {
+    fn view_for_hwnd(&self, hwnd: HWND) -> Result<Com, String> {
         let views = self
             .views
             .as_ref()
             .ok_or(crate::i18n::text("desktop-operation-unsupported"))?;
-        let desktops = self.desktops()?;
-        let target = desktops
-            .get(index)
-            .ok_or(crate::i18n::text("desktop-number-is-out-of-range"))?;
         unsafe {
             let get_view: unsafe extern "system" fn(Ptr, HWND, *mut Ptr) -> i32 =
                 std::mem::transmute(views.slot(GET_VIEW_FOR_HWND_SLOT));
@@ -370,10 +388,60 @@ impl DesktopManager {
                 }
             }
             check(hr)?;
-            let view = Com::new(view)?;
+            Com::new(view)
+        }
+    }
+    pub fn move_window_to_desktop(&self, hwnd: HWND, index: usize) -> Result<(), String> {
+        let view = self.view_for_hwnd(hwnd)?;
+        let desktops = self.desktops()?;
+        let target = desktops
+            .get(index)
+            .ok_or(crate::i18n::text("desktop-number-is-out-of-range"))?;
+        unsafe {
             let move_view: unsafe extern "system" fn(Ptr, Ptr, Ptr) -> i32 =
                 std::mem::transmute(self.manager.slot(self.profile.move_view));
             check(move_view(self.manager.0, view.0, target.0))
+        }
+    }
+    pub fn can_pin(&self) -> bool {
+        self.views.is_some() && self.pinned.is_some()
+    }
+    pub fn is_window_pinned(&self, hwnd: HWND) -> Result<bool, String> {
+        let pinned = self
+            .pinned
+            .as_ref()
+            .ok_or(crate::i18n::text("desktop-operation-unsupported"))?;
+        let view = self.view_for_hwnd(hwnd)?;
+        unsafe {
+            let f: unsafe extern "system" fn(Ptr, Ptr, *mut i32) -> i32 =
+                std::mem::transmute(pinned.slot(IS_VIEW_PINNED_SLOT));
+            let mut flag = 0i32;
+            check(f(pinned.0, view.0, &mut flag))?;
+            Ok(flag != 0)
+        }
+    }
+    pub fn toggle_window_pin(&self, hwnd: HWND) -> Result<bool, String> {
+        let pinned = self
+            .pinned
+            .as_ref()
+            .ok_or(crate::i18n::text("desktop-operation-unsupported"))?;
+        let view = self.view_for_hwnd(hwnd)?;
+        unsafe {
+            let is_pinned: unsafe extern "system" fn(Ptr, Ptr, *mut i32) -> i32 =
+                std::mem::transmute(pinned.slot(IS_VIEW_PINNED_SLOT));
+            let mut flag = 0i32;
+            check(is_pinned(pinned.0, view.0, &mut flag))?;
+            if flag != 0 {
+                let unpin: unsafe extern "system" fn(Ptr, Ptr) -> i32 =
+                    std::mem::transmute(pinned.slot(UNPIN_VIEW_SLOT));
+                check(unpin(pinned.0, view.0))?;
+                Ok(false)
+            } else {
+                let pin: unsafe extern "system" fn(Ptr, Ptr) -> i32 =
+                    std::mem::transmute(pinned.slot(PIN_VIEW_SLOT));
+                check(pin(pinned.0, view.0))?;
+                Ok(true)
+            }
         }
     }
     pub fn create_desktop(&self) -> Result<u128, String> {

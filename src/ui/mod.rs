@@ -38,20 +38,25 @@ pub unsafe fn theme(hwnd: HWND, dark: bool) {
         4,
     );
 }
-pub fn color(s: &str, default: u32) -> u32 {
-    let s = s.to_lowercase();
+pub fn parse_color(s: &str) -> Option<u32> {
+    let s = s.trim().to_lowercase();
     if let Some((_, value)) = colors::COLORS.iter().find(|(name, _)| *name == s) {
-        return *value;
+        return Some(*value);
     }
-    let hex = s.strip_prefix('#').unwrap_or("").to_string();
+    let hex = s.strip_prefix('#')?;
     let hex = if hex.len() == 3 {
-        hex.chars().flat_map(|c| [c, c]).collect()
+        hex.chars().flat_map(|c| [c, c]).collect::<String>()
+    } else if hex.len() == 6 {
+        hex.to_string()
     } else {
-        hex
+        return None;
     };
     u32::from_str_radix(&hex, 16)
+        .ok()
         .map(|rgb| ((rgb & 255) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 255))
-        .unwrap_or(default)
+}
+pub fn color(s: &str, default: u32) -> u32 {
+    parse_color(s).unwrap_or(default)
 }
 unsafe fn create_font(name: &str, size: i32, quality: u8) -> HFONT {
     let parts: Vec<_> = name.split(',').map(str::trim).collect();

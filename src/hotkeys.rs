@@ -9,6 +9,7 @@ pub enum Action {
     MoveWindowForward,
     MoveWindowBackward,
     MoveToDesktop(usize),
+    PinWindow,
 }
 impl Action {
     pub fn parse(s: &str) -> Result<Self, String> {
@@ -19,6 +20,7 @@ impl Action {
             "previousdesktop" => Ok(Self::Previous),
             "movewindowforward" | "movetodesktopforward" => Ok(Self::MoveWindowForward),
             "movewindowbackward" | "movetodesktopbackward" => Ok(Self::MoveWindowBackward),
+            "pinwindow" | "togglepinwindow" => Ok(Self::PinWindow),
             _ => s
                 .strip_prefix("movetodesktop")
                 .and_then(|s| s.parse::<usize>().ok())
@@ -94,6 +96,7 @@ pub fn bindings(s: &Settings) -> Result<Vec<Binding>, String> {
         ("useHotKeyToSwitchDesktopBackward", "DesktopBackward"),
         ("useHotKeyToMoveWindowForward", "MoveWindowForward"),
         ("useHotKeyToMoveWindowBackward", "MoveWindowBackward"),
+        ("useHotKeyToPinWindow", "PinWindow"),
     ] {
         let k = format!("feature.{feature}");
         if s.bool(&k) {
@@ -333,6 +336,14 @@ mod tests {
             Action::MoveToDesktop(2)
         );
         assert!(parse("Ctrl + Shift + D0 = MoveToDesktop0").is_err());
+        assert_eq!(
+            parse("Ctrl + Shift + P = PinWindow").unwrap().action,
+            Action::PinWindow
+        );
+        assert_eq!(
+            parse("Ctrl + Shift + P = TogglePinWindow").unwrap().action,
+            Action::PinWindow
+        );
     }
     #[test]
     fn move_window_bindings_follow_settings() {
@@ -345,11 +356,13 @@ mod tests {
         s.set("feature.useHotKeyToMoveWindowForward", "true");
         s.set("feature.useHotKeyToMoveWindowBackward", "true");
         s.set("feature.useHotKeyToMoveWindowToDesktopNumber", "true");
+        s.set("feature.useHotKeyToPinWindow", "true");
         let list = bindings(&s).unwrap();
-        assert_eq!(list.len(), 11);
+        assert_eq!(list.len(), 12);
         assert!(list.iter().any(|b| b.action == Action::MoveWindowForward));
         assert!(list.iter().any(|b| b.action == Action::MoveWindowBackward));
         assert!(list.iter().any(|b| b.action == Action::MoveToDesktop(0)));
         assert!(list.iter().any(|b| b.action == Action::MoveToDesktop(8)));
+        assert!(list.iter().any(|b| b.action == Action::PinWindow));
     }
 }

@@ -12,6 +12,9 @@
 * Settings and the configuration editor no longer require installing Microsoft Windows App Runtime; the app now runs as a standalone zero-dependency executable.
 * Turn off click-through on the always-visible desktop label to right-click for quick desktop management (switch, new, rename, delete) or scroll the mouse wheel to switch desktops, with an optional scroll-direction invert toggle.
 * Send the active window to the previous desktop, next desktop, or desktops 1–9 using customizable keyboard shortcuts. By default you stay on the current desktop; turn on "Follow moved window" to switch along with it.
+* Choose what happens when switching past the first or last desktop: stop (default), wrap around, or create a new desktop on the right.
+* Pin or unpin the active window on all virtual desktops with a customizable shortcut (default `Ctrl + Shift + P`) or from the status label's right-click menu.
+* Optionally show the desktop count (such as `2/5 Work`) and a per-desktop colored accent bar on the always-visible desktop label and in the Settings preview.
 
 ## Changes
 * Add `it`, `ja` and `ko` Fluent catalogs (all 234 messages), declare them as MSIX resource languages, and support them in the screenshot script. Regional variants such as `it-CH`, `ja-JP` and `ko-KR` resolve to them.
@@ -28,6 +31,9 @@
 * Add `src/ui/rename_dialog.rs` as a DPI-scaled Win32 modal input dialog reusing `settings_process::set_caption_icons` and `ui::theme`. Make `Overlays` interactive when `feature.showDesktopStatusOverlay.clickThrough` is `false` (default `true`), disabling `fadeOnHover` in interactive mode and posting `STATUS_MENU`/`STATUS_WHEEL` to the host window.
 * Add 13 configuration defaults (85 total): `feature.showDesktopStatusOverlay.{clickThrough,wheelScroll,wheelInvert}`, `feature.useHotKeyToMoveWindowToDesktopNumber{,.hotkey,.useDigits,.useNumpadDigits,.useFunctionKeys,.follow}`, `feature.useHotKeyToMoveWindowForward{,.hotkey}`, and `feature.useHotKeyToMoveWindowBackward{,.hotkey}`. Add `MoveToDesktop1..N`, `MoveWindowForward`/`MoveToDesktopForward`, and `MoveWindowBackward`/`MoveToDesktopBackward` hotkey actions.
 * Add 23 localization keys across all nine `.ftl` catalogs and update `docs/Settings.md`, `docs/Hotkeys.md`, and `docs/architecture.md`.
+* Connect `IVirtualDesktopPinnedApps` (`4CE81583-1E4C-4632-A621-07A53543148F`, trying both legacy `B5A399E7-...` and self-CLSID via `QueryService`) in `src/platform/desktop.rs` for `is_window_pinned` and `toggle_window_pin`, reusing shared `view_for_hwnd`. Add `PinWindow`/`TogglePinWindow` hotkey action, brief switch-overlay confirmation, and a checked menu item in `status_menu` (capturing the foreground window before focusing the host).
+* Add 6 configuration defaults (91 total): `feature.desktopSwitchBoundary` (`"stop"`, `"wrap"`, `"create"`), `feature.useHotKeyToPinWindow{,.hotkey}`, `feature.showDesktopStatusOverlay.showCount`, and `theme.status.{accentBar,accentColors}`. Sync boundary navigation state into tray arrows, and render count prefixes and left-edge accent bars identically in live status overlays and the Settings preview.
+* Add 16 localization keys across all nine `.ftl` catalogs (273 messages each).
 
 ## Fixes
 * Smooth uneven edges on tray numbers, initials, and arrows at Windows display scaling levels.

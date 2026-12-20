@@ -158,6 +158,9 @@ impl Settings {
         if !["auto", "light", "dark"].contains(&self.get("general.theme")) {
             return Err(crate::i18n::text("theme-must-be-auto-light-or-dark").into());
         }
+        if !["stop", "wrap", "create"].contains(&self.get("feature.desktopSwitchBoundary")) {
+            return Err(crate::i18n::text("invalid-boundary-mode").into());
+        }
         if !crate::i18n::valid_language(self.get("general.language")) {
             return Err(crate::i18n::text("invalid-language").into());
         }
@@ -395,7 +398,13 @@ mod tests {
         assert_eq!(s.get("general.theme"), "dark");
         assert!(s.bool("feature.showDesktopNumberInIconTray"));
         assert!(s.validate().is_ok());
-        assert_eq!(DEFAULTS.len(), 85);
+        assert_eq!(DEFAULTS.len(), 91);
+        for mode in ["stop", "wrap", "create"] {
+            s.set("feature.desktopSwitchBoundary", mode);
+            assert!(s.validate().is_ok(), "{mode}");
+        }
+        s.set("feature.desktopSwitchBoundary", "loop");
+        assert!(s.validate().is_err());
     }
     #[test]
     fn saving_preserves_unknown_keys_and_never_cli_overrides() {

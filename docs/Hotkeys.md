@@ -36,6 +36,7 @@ Hotkey settings always define an action:
 - ``MoveToDesktop3...``
 - ``MoveWindowForward`` (alias: ``MoveToDesktopForward``)
 - ``MoveWindowBackward`` (alias: ``MoveToDesktopBackward``)
+- ``PinWindow`` (alias: ``TogglePinWindow``)
 
 See [Actions Documentation](https://github.com/dankrusi/WindowsVirtualDesktopHelper/blob/main/docs/Actions.md)
 for more information on actions.
@@ -61,6 +62,7 @@ In Settings → Keyboard shortcuts → **Move active window**, you can enable sh
 - `feature.useHotKeyToMoveWindowBackward` (default `false`, hotkey `Ctrl + Shift + Left`)
 - `feature.useHotKeyToMoveWindowToDesktopNumber` (default `false`, modifier `Ctrl + Shift`, `useDigits` `true`, `useNumpadDigits` `false`, `useFunctionKeys` `false`)
 - `feature.useHotKeyToMoveWindowToDesktopNumber.follow` (default `false`): stays on the current desktop by default; enable to switch to the target desktop after moving the window.
+- `feature.useHotKeyToPinWindow` (default `false`, hotkey `Ctrl + Shift + P`): pin or unpin the active window so it appears on every virtual desktop.
 
 ### Hotkeys
 

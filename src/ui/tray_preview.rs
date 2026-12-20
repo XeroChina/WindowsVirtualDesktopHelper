@@ -106,11 +106,14 @@ impl Preview {
         self.textures_dirty = true;
         self.desktop_cache_dirty = true;
     }
-    pub fn desktop_name(&self) -> &str {
+    pub fn desktop_info(&self) -> (usize, usize, &str) {
         self.snapshot
             .as_ref()
-            .map(|s| s.active().name.as_str())
-            .unwrap_or(crate::i18n::text("desktop-preview"))
+            .map(|s| (s.current, s.desktops.len(), s.active().name.as_str()))
+            .unwrap_or((0, 1, crate::i18n::text("desktop-preview")))
+    }
+    pub fn desktop_name(&self) -> &str {
+        self.desktop_info().2
     }
     fn ensure_icon_textures(&mut self, ctx: &egui::Context) {
         if !self.textures_dirty {
@@ -154,7 +157,12 @@ impl Preview {
             if !settings.bool(feature) {
                 continue;
             }
-            let mut appearance = super::overlay::Appearance::new(settings, status);
+            let (idx, total, name) = self.desktop_info();
+            let mut appearance = if status {
+                super::overlay::Appearance::for_desktop(settings, true, idx, name)
+            } else {
+                super::overlay::Appearance::new(settings, false)
+            };
             appearance.width = (appearance.width as f64 * DETAIL_SCALE).round() as i32;
             appearance.height = (appearance.height as f64 * DETAIL_SCALE).round() as i32;
             appearance.radius = (appearance.radius as f64 * DETAIL_SCALE).round() as i32;
@@ -162,9 +170,14 @@ impl Preview {
             let bounds = appearance.bounds(layout.work, self.metrics.dpi);
             let w = (((bounds.right - bounds.left) as f64 * raster_scale).round() as i32).max(1);
             let h = (((bounds.bottom - bounds.top) as f64 * raster_scale).round() as i32).max(1);
+            let label = if status {
+                super::overlay::format_status_label(settings, idx, total, name)
+            } else {
+                name.to_string()
+            };
             let pixels = super::overlay::preview_pixels(
                 &appearance,
-                self.desktop_name(),
+                &label,
                 w,
                 h,
                 dpi_scale * raster_scale,

@@ -216,19 +216,15 @@ pub fn icon_specs(s: &Settings, snap: &Snapshot) -> Vec<(u32, String, bool)> {
         icons.push((2, desktop_initial(s, &snap.active().name), true));
     }
     if s.bool("feature.showPrevNextIcons") {
-        if !hide || index > 0 {
-            icons.push((
-                3,
-                s.get("feature.showPrevNextIcons.prevChar").into(),
-                index > 0,
-            ));
+        let boundary = s.get("feature.desktopSwitchBoundary");
+        let len = snap.desktops.len();
+        let can_prev = index > 0 || (boundary == "wrap" && len > 1);
+        let can_next = index + 1 < len || (boundary == "wrap" && len > 1) || boundary == "create";
+        if !hide || can_prev {
+            icons.push((3, s.get("feature.showPrevNextIcons.prevChar").into(), can_prev));
         }
-        if !hide || index + 1 < snap.desktops.len() {
-            icons.push((
-                4,
-                s.get("feature.showPrevNextIcons.nextChar").into(),
-                index + 1 < snap.desktops.len(),
-            ));
+        if !hide || can_next {
+            icons.push((4, s.get("feature.showPrevNextIcons.nextChar").into(), can_next));
         }
     }
     if icons.is_empty() {
@@ -803,6 +799,41 @@ mod tests {
             s.set(key, "false");
         }
         assert_eq!(icon_specs(&s, &snap), vec![(5, "\u{25a6}".into(), true)]);
+    }
+    #[test]
+    fn boundary_modes_enable_navigation_arrows_at_edges() {
+        use crate::platform::desktop::Desktop;
+        let mut s = Settings {
+            config: Default::default(),
+            arguments: Default::default(),
+            path: Default::default(),
+        };
+        let mut snap = Snapshot {
+            current: 0,
+            desktops: vec![
+                Desktop {
+                    id: 1,
+                    name: "One".into(),
+                },
+                Desktop {
+                    id: 2,
+                    name: "Two".into(),
+                },
+            ],
+        };
+        s.set("feature.desktopSwitchBoundary", "wrap");
+        let icons = icon_specs(&s, &snap);
+        assert!(icons.iter().any(|(id, _, en)| *id == 3 && *en));
+        assert!(icons.iter().any(|(id, _, en)| *id == 4 && *en));
+        snap.current = 1;
+        s.set("feature.desktopSwitchBoundary", "create");
+        let icons = icon_specs(&s, &snap);
+        assert!(icons.iter().any(|(id, _, en)| *id == 3 && *en));
+        assert!(icons.iter().any(|(id, _, en)| *id == 4 && *en));
+        snap.current = 0;
+        let icons = icon_specs(&s, &snap);
+        assert!(icons.iter().any(|(id, _, en)| *id == 3 && !*en));
+        assert!(icons.iter().any(|(id, _, en)| *id == 4 && *en));
     }
     #[test]
     fn transparent_icons_have_coverage_and_clear_corners_at_each_dpi() {

@@ -27,11 +27,51 @@ pub struct Appearance {
     pub position: String,
     pub fg: u32,
     pub bg: u32,
+    pub accent: Option<u32>,
     pub font: String,
     pub font_size: f64,
     pub opacity: u8,
     pub radius: i32,
     pub border: bool,
+}
+pub fn format_status_label(
+    settings: &Settings,
+    current: usize,
+    total: usize,
+    name: &str,
+) -> String {
+    if settings.bool("feature.showDesktopStatusOverlay.showCount") && total > 0 {
+        format!("{}/{total} {name}", current + 1)
+    } else {
+        name.to_string()
+    }
+}
+pub fn accent_color(settings: &Settings, index: usize, name: &str) -> Option<u32> {
+    if !settings.bool("theme.status.accentBar") {
+        return None;
+    }
+    let number = (index + 1).to_string();
+    let mut palette = Vec::new();
+    let mut override_color = None;
+    for raw in settings.get("theme.status.accentColors").split([',', ';']) {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if let Some((key, value)) = entry.split_once('=') {
+            let key = key.trim();
+            if key == number || key.eq_ignore_ascii_case(name) {
+                if let Some(color) = super::parse_color(value) {
+                    override_color = Some(color);
+                }
+            }
+        } else if let Some(color) = super::parse_color(entry) {
+            palette.push(color);
+        }
+    }
+    override_color
+        .or_else(|| (!palette.is_empty()).then(|| palette[index % palette.len()]))
+        .or(Some(0x00d47800))
 }
 impl Appearance {
     pub fn new(settings: &Settings, status: bool) -> Self {
@@ -60,6 +100,7 @@ impl Appearance {
                 0xffffff,
             ),
             bg: super::color(settings.get(&format!("{section}.overlayBG.{theme}")), 0),
+            accent: None,
             font: settings.get(&format!("{section}.font")).into(),
             font_size: settings.number(&format!("{section}.fontSize")),
             opacity: if settings.bool(&format!("{feature}.translucent")) {
@@ -74,6 +115,13 @@ impl Appearance {
             },
             border: settings.bool(&format!("{section}.border")),
         }
+    }
+    pub fn for_desktop(settings: &Settings, status: bool, index: usize, name: &str) -> Self {
+        let mut appearance = Self::new(settings, status);
+        if status {
+            appearance.accent = accent_color(settings, index, name);
+        }
+        appearance
     }
     pub fn bounds(&self, work: RECT, dpi: u32) -> RECT {
         let w = scale(self.width, dpi).min(work.right - work.left);
@@ -124,6 +172,12 @@ pub fn preview_pixels(
             label: label.into(),
             fg: appearance.fg,
             bg: appearance.bg,
+            accent: appearance.accent,
+            accent_width: if appearance.accent.is_some() {
+                (4.0 * scale).round().max(1.0) as i32
+            } else {
+                0
+            },
             font: super::font(
                 &appearance.font,
                 (appearance.font_size * 96. / 72. * scale).round().max(1.) as i32,
@@ -213,6 +267,29 @@ impl Overlays {
         }
     }
     pub fn show(&mut self, s: &Settings, label: &str, status: bool, duration: Option<u32>) {
+        let appearance = Appearance::new(s, status);
+        self.show_with_appearance(s, label, status, duration, appearance);
+    }
+    pub fn show_status(
+        &mut self,
+        s: &Settings,
+        current: usize,
+        total: usize,
+        name: &str,
+        duration: Option<u32>,
+    ) {
+        let label = format_status_label(s, current, total, name);
+        let appearance = Appearance::for_desktop(s, true, current, name);
+        self.show_with_appearance(s, &label, true, duration, appearance);
+    }
+    fn show_with_appearance(
+        &mut self,
+        s: &Settings,
+        label: &str,
+        status: bool,
+        duration: Option<u32>,
+        appearance: Appearance,
+    ) {
         self.clear();
         unsafe {
             let feature = if status {
@@ -220,7 +297,6 @@ impl Overlays {
             } else {
                 "feature.showDesktopSwitchOverlay"
             };
-            let appearance = Appearance::new(s, status);
             let click_through = !status
                 || self.host.is_null()
                 || s.bool("feature.showDesktopStatusOverlay.clickThrough");
@@ -273,6 +349,12 @@ impl Overlays {
                     label: label.into(),
                     fg: appearance.fg,
                     bg: appearance.bg,
+                    accent: appearance.accent,
+                    accent_width: if appearance.accent.is_some() {
+                        scale(4, dpi).max(2)
+                    } else {
+                        0
+                    },
                     font: super::font(
                         &appearance.font,
                         (appearance.font_size * dpi as f64 / 72.) as i32,
@@ -364,6 +446,8 @@ struct State {
     label: String,
     fg: u32,
     bg: u32,
+    accent: Option<u32>,
+    accent_width: i32,
     font: HFONT,
     alpha: u8,
     target: u8,
@@ -425,6 +509,17 @@ pub fn position(r: RECT, w: i32, h: i32, offset: i32, pos: &str) -> (i32, i32) {
 }
 unsafe fn paint(dc: HDC, r: RECT, s: &State) {
     super::fill(dc, &r, s.bg);
+    if let Some(color) = s.accent {
+        if s.accent_width > 0 {
+            let bar = RECT {
+                left: 0,
+                top: 0,
+                right: s.accent_width.min(r.right),
+                bottom: r.bottom,
+            };
+            super::fill(dc, &bar, color);
+        }
+    }
     if s.border {
         let pen = CreatePen(PS_SOLID, s.stroke, s.fg);
         let old_pen = SelectObject(dc, pen);
@@ -447,10 +542,14 @@ unsafe fn paint(dc: HDC, r: RECT, s: &State) {
         SelectObject(dc, old_pen);
         DeleteObject(pen);
     }
+    let text_rect = RECT {
+        left: r.left + s.accent_width,
+        ..r
+    };
     super::text(
         dc,
         &s.label,
-        r,
+        text_rect,
         s.fg,
         s.font,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -630,6 +729,44 @@ mod tests {
         }
         // About 130 ms at 16 ms per frame.
         assert_eq!(frames, 8);
+    }
+    #[test]
+    fn status_label_and_accent_colors_support_palette_and_overrides() {
+        let mut s = Settings {
+            config: Default::default(),
+            arguments: Default::default(),
+            path: Default::default(),
+        };
+        assert_eq!(format_status_label(&s, 1, 5, "Work"), "Work");
+        s.set("feature.showDesktopStatusOverlay.showCount", "true");
+        assert_eq!(format_status_label(&s, 1, 5, "Work"), "2/5 Work");
+        assert_eq!(format_status_label(&s, 0, 0, "Work"), "Work");
+        assert_eq!(accent_color(&s, 0, "Work"), None);
+
+        s.set("theme.status.accentBar", "true");
+        s.set(
+            "theme.status.accentColors",
+            "#112233, #445566; 2=#ff0000, work=green, invalid",
+        );
+        // Positional color wraps across the palette.
+        assert_eq!(accent_color(&s, 0, "Home"), Some(0x00332211));
+        assert_eq!(accent_color(&s, 2, "Home"), Some(0x00332211));
+        // Numeric (1-based) and case-insensitive name overrides take precedence.
+        assert_eq!(accent_color(&s, 1, "Other"), Some(0x000000ff));
+        assert_eq!(accent_color(&s, 0, "Work"), Some(0x00008000));
+        // Invalid/empty palette falls back to default blue (#0078d4).
+        s.set("theme.status.accentColors", "not-a-color");
+        assert_eq!(accent_color(&s, 0, "Home"), Some(0x00d47800));
+
+        // Verify preview pixels render the accent bar on the left edge.
+        s.set("theme.status.roundedCorners", "false");
+        s.set("feature.showDesktopStatusOverlay.translucent", "false");
+        s.set("theme.status.accentColors", "#ff0000");
+        let app = Appearance::for_desktop(&s, true, 0, "Work");
+        let pixels = preview_pixels(&app, "", 60, 20, 1.0);
+        // Win32 COLORREF is 0x00BBGGRR, DIB pixels are 0xAARRGGBB.
+        assert_eq!(pixels[10 * 60 + 1] & 0xffffff, 0xff0000);
+        assert_eq!(pixels[10 * 60 + 30] & 0xffffff, 0x000000);
     }
     #[test]
     fn wheel_steps_accumulates_fractional_deltas_and_respects_invert() {

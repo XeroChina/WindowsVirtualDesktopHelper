@@ -41,6 +41,34 @@ impl Drop for Hook {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoundaryStep {
+    Switch(usize),
+    CreateAndSwitch,
+    None,
+}
+fn boundary_step(current: usize, total: usize, forward: bool, mode: &str) -> BoundaryStep {
+    if total == 0 {
+        return BoundaryStep::None;
+    }
+    if forward {
+        if current + 1 < total {
+            BoundaryStep::Switch(current + 1)
+        } else if mode == "wrap" && total > 1 {
+            BoundaryStep::Switch(0)
+        } else if mode == "create" {
+            BoundaryStep::CreateAndSwitch
+        } else {
+            BoundaryStep::None
+        }
+    } else if current > 0 {
+        BoundaryStep::Switch(current - 1)
+    } else if mode == "wrap" && total > 1 {
+        BoundaryStep::Switch(total - 1)
+    } else {
+        BoundaryStep::None
+    }
+}
 enum ApplyError {
     ShortcutConflict(String),
     Other(String),
@@ -125,8 +153,13 @@ impl App {
         }
         self.update_tray();
         if connected && self.settings.bool("feature.showDesktopStatusOverlay") {
-            self.status
-                .show(&self.settings, &self.snapshot.active().name, true, None);
+            self.status.show_status(
+                &self.settings,
+                self.snapshot.current,
+                self.snapshot.desktops.len(),
+                &self.snapshot.active().name,
+                None,
+            );
         } else {
             self.status.clear();
         }
@@ -149,70 +182,157 @@ impl App {
         self.update_ui();
         let _ = self.refresh();
     }
+    fn create_and_switch_desktop(&mut self) -> Result<usize, String> {
+        let new_id = self
+            .connection
+            .manager()
+            .ok_or_else(|| crate::i18n::text("desktop-connection-is-unavailable").to_string())
+            .and_then(DesktopManager::create_desktop)?;
+        self.refresh()?;
+        let idx = self
+            .snapshot
+            .desktops
+            .iter()
+            .position(|d| d.id == new_id)
+            .or_else(|| self.snapshot.desktops.len().checked_sub(1))
+            .ok_or_else(|| crate::i18n::text("invalid-virtual-desktop-count").to_string())?;
+        if let Some(m) = self.connection.manager() {
+            m.switch(idx)?;
+        }
+        let _ = self.refresh();
+        Ok(idx)
+    }
+    fn show_pin_feedback(&mut self, pinned: bool) {
+        if self.settings.bool("feature.showDesktopSwitchOverlay") {
+            let text = crate::i18n::text(if pinned {
+                "pinned-to-all-desktops"
+            } else {
+                "unpinned-from-all-desktops"
+            });
+            let duration = self
+                .settings
+                .int("feature.showDesktopSwitchOverlay.duration") as u32;
+            self.overlay
+                .show(&self.settings, text, false, Some(duration));
+        }
+    }
     fn execute(&mut self, action: Action) {
         if self.refresh().is_err() {
             return;
         }
         let i = self.snapshot.current;
+        let total = self.snapshot.desktops.len();
+        let boundary = self.settings.get("feature.desktopSwitchBoundary");
+        if matches!(action, Action::PinWindow) {
+            let Some(target_hwnd) = (unsafe { foreground_movable_window() }) else {
+                return;
+            };
+            let result = self
+                .connection
+                .manager()
+                .ok_or_else(|| crate::i18n::text("desktop-connection-is-unavailable").to_string())
+                .and_then(|m| m.toggle_window_pin(target_hwnd));
+            match result {
+                Ok(pinned) => self.show_pin_feedback(pinned),
+                Err(e) => platform::log(&e),
+            }
+            return;
+        }
         if matches!(
             action,
             Action::MoveToDesktop(_) | Action::MoveWindowForward | Action::MoveWindowBackward
         ) {
-            let target = match action {
-                Action::MoveToDesktop(n) => (n < self.snapshot.desktops.len()).then_some(n),
-                Action::MoveWindowForward => {
-                    (i + 1 < self.snapshot.desktops.len()).then_some(i + 1)
-                }
-                Action::MoveWindowBackward => i.checked_sub(1),
-                _ => None,
-            };
-            let Some(n) = target else {
-                return;
-            };
             let Some(target_hwnd) = (unsafe { foreground_movable_window() }) else {
                 return;
             };
             let follow = self
                 .settings
                 .bool("feature.useHotKeyToMoveWindowToDesktopNumber.follow");
-            let result = self
-                .connection
-                .manager()
-                .ok_or_else(|| crate::i18n::text("desktop-connection-is-unavailable").to_string())
-                .and_then(|m| {
-                    m.move_window_to_desktop(target_hwnd, n)?;
-                    if follow {
-                        m.switch(n)?;
+            let step = match action {
+                Action::MoveToDesktop(n) if n < total => BoundaryStep::Switch(n),
+                Action::MoveWindowForward => boundary_step(i, total, true, boundary),
+                Action::MoveWindowBackward => boundary_step(i, total, false, boundary),
+                _ => BoundaryStep::None,
+            };
+            let result: Result<(), String> = match step {
+                BoundaryStep::None => return,
+                BoundaryStep::Switch(n) => self
+                    .connection
+                    .manager()
+                    .ok_or_else(|| {
+                        crate::i18n::text("desktop-connection-is-unavailable").to_string()
+                    })
+                    .and_then(|m| {
+                        m.move_window_to_desktop(target_hwnd, n)?;
+                        if follow {
+                            m.switch(n)?;
+                        }
+                        Ok(())
+                    }),
+                BoundaryStep::CreateAndSwitch => (|| {
+                    let new_id = self
+                        .connection
+                        .manager()
+                        .ok_or_else(|| {
+                            crate::i18n::text("desktop-connection-is-unavailable").to_string()
+                        })
+                        .and_then(DesktopManager::create_desktop)?;
+                    self.refresh()?;
+                    let idx = self
+                        .snapshot
+                        .desktops
+                        .iter()
+                        .position(|d| d.id == new_id)
+                        .or_else(|| self.snapshot.desktops.len().checked_sub(1))
+                        .ok_or_else(|| {
+                            crate::i18n::text("invalid-virtual-desktop-count").to_string()
+                        })?;
+                    if let Some(m) = self.connection.manager() {
+                        m.move_window_to_desktop(target_hwnd, idx)?;
+                        if follow {
+                            m.switch(idx)?;
+                        }
                     }
                     Ok(())
-                });
+                })(),
+            };
             if let Err(e) = result {
                 platform::log(&e);
             }
             let _ = self.refresh();
             return;
         }
-        let target = match action {
-            Action::Desktop(n) => Some(n),
-            Action::Forward => (i + 1 < self.snapshot.desktops.len()).then_some(i + 1),
-            Action::Backward => i.checked_sub(1),
-            Action::Previous => self.history.previous(&self.snapshot),
-            _ => None,
+        let step = match action {
+            Action::Desktop(n) => BoundaryStep::Switch(n),
+            Action::Forward => boundary_step(i, total, true, boundary),
+            Action::Backward => boundary_step(i, total, false, boundary),
+            Action::Previous => self
+                .history
+                .previous(&self.snapshot)
+                .map_or(BoundaryStep::None, BoundaryStep::Switch),
+            _ => BoundaryStep::None,
         };
-        let Some(n) = target else {
-            return;
+        let n = match step {
+            BoundaryStep::None => return,
+            BoundaryStep::CreateAndSwitch => {
+                if let Err(e) = self.create_and_switch_desktop() {
+                    platform::log(&e);
+                }
+                return;
+            }
+            BoundaryStep::Switch(n) => n,
         };
         let result = self
             .connection
             .manager()
-            .ok_or(crate::i18n::text("desktop-connection-is-unavailable").into())
+            .ok_or_else(|| crate::i18n::text("desktop-connection-is-unavailable").to_string())
             .and_then(|m| m.switch(n));
         if let Err(e) = result {
             self.connection.failed(&e);
             self.update_ui();
             let result = match action {
-                Action::Forward => platform::input::chord(&[0x11, 0x5b], 0x27),
-                Action::Backward => platform::input::chord(&[0x11, 0x5b], 0x25),
+                Action::Forward if n == i + 1 => platform::input::chord(&[0x11, 0x5b], 0x27),
+                Action::Backward if n + 1 == i => platform::input::chord(&[0x11, 0x5b], 0x25),
                 _ => Err(e),
             };
             if let Err(e) = result {
@@ -344,6 +464,8 @@ impl App {
         }
     }
     unsafe fn status_menu(&mut self) {
+        // Capture the user's active window before focusing the host for TrackPopupMenu.
+        let active_win = foreground_movable_window();
         let _ = self.refresh();
         let menu = CreatePopupMenu();
         for (i, d) in self.snapshot.desktops.iter().enumerate() {
@@ -361,6 +483,14 @@ impl App {
             .manager()
             .is_some_and(DesktopManager::can_rename);
         let can_remove = self.snapshot.desktops.len() > 1;
+        let can_pin = active_win.is_some()
+            && self
+                .connection
+                .manager()
+                .is_some_and(DesktopManager::can_pin);
+        let is_pinned = active_win
+            .and_then(|h| self.connection.manager()?.is_window_pinned(h).ok())
+            .unwrap_or(false);
         AppendMenuW(
             menu,
             MF_STRING,
@@ -378,6 +508,19 @@ impl App {
             MF_STRING | if can_remove { 0 } else { MF_GRAYED },
             3,
             wide(crate::i18n::text("delete-desktop")).as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING
+                | if !can_pin {
+                    MF_GRAYED
+                } else if is_pinned {
+                    MF_CHECKED
+                } else {
+                    0
+                },
+            5,
+            wide(crate::i18n::text("pin-window-to-all-desktops")).as_ptr(),
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(
@@ -403,33 +546,23 @@ impl App {
         match cmd {
             n if n >= 100 => self.execute(Action::Desktop(n - 100)),
             1 => {
-                let result = self
-                    .connection
-                    .manager()
-                    .ok_or_else(|| {
-                        crate::i18n::text("desktop-connection-is-unavailable").to_string()
-                    })
-                    .and_then(DesktopManager::create_desktop);
-                match result {
-                    Ok(new_id) => {
-                        if self.refresh().is_ok() {
-                            if let Some(idx) = self
-                                .snapshot
-                                .desktops
-                                .iter()
-                                .position(|d| d.id == new_id)
-                                .or_else(|| self.snapshot.desktops.len().checked_sub(1))
-                            {
-                                if let Some(m) = self.connection.manager() {
-                                    if let Err(e) = m.switch(idx) {
-                                        platform::log(&e);
-                                    }
-                                }
-                            }
-                            let _ = self.refresh();
-                        }
+                if let Err(e) = self.create_and_switch_desktop() {
+                    platform::report(&e);
+                }
+            }
+            5 => {
+                if let Some(hwnd) = active_win {
+                    let result = self
+                        .connection
+                        .manager()
+                        .ok_or_else(|| {
+                            crate::i18n::text("desktop-connection-is-unavailable").to_string()
+                        })
+                        .and_then(|m| m.toggle_window_pin(hwnd));
+                    match result {
+                        Ok(pinned) => self.show_pin_feedback(pinned),
+                        Err(e) => platform::log(&e),
                     }
-                    Err(e) => platform::report(&e),
                 }
             }
             2 => {
@@ -881,5 +1014,31 @@ unsafe fn dispatch(app: &mut App, hwnd: HWND, msg: u32, w: usize, l: isize) -> i
             0
         }
         _ => DefWindowProcW(hwnd, msg, w, l),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn boundary_step_handles_stop_wrap_and_create() {
+        assert_eq!(boundary_step(0, 0, true, "wrap"), BoundaryStep::None);
+        assert_eq!(boundary_step(0, 1, true, "wrap"), BoundaryStep::None);
+        assert_eq!(boundary_step(0, 1, false, "wrap"), BoundaryStep::None);
+        assert_eq!(
+            boundary_step(0, 1, true, "create"),
+            BoundaryStep::CreateAndSwitch
+        );
+        assert_eq!(boundary_step(0, 1, false, "create"), BoundaryStep::None);
+        assert_eq!(boundary_step(2, 3, true, "stop"), BoundaryStep::None);
+        assert_eq!(boundary_step(0, 3, false, "stop"), BoundaryStep::None);
+        assert_eq!(boundary_step(2, 3, true, "wrap"), BoundaryStep::Switch(0));
+        assert_eq!(boundary_step(0, 3, false, "wrap"), BoundaryStep::Switch(2));
+        assert_eq!(
+            boundary_step(2, 3, true, "create"),
+            BoundaryStep::CreateAndSwitch
+        );
+        assert_eq!(boundary_step(1, 3, true, "create"), BoundaryStep::Switch(2));
+        assert_eq!(boundary_step(0, 3, false, "create"), BoundaryStep::None);
     }
 }

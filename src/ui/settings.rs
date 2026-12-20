@@ -43,6 +43,11 @@ const THEME: [(&str, &str); 3] = [
     ("light", "light"),
     ("dark", "dark"),
 ];
+const BOUNDARY: [(&str, &str); 3] = [
+    ("stop", "boundary-stop"),
+    ("wrap", "boundary-wrap"),
+    ("create", "boundary-create"),
+];
 const MODIFIERS: [(&str, &str); 5] = [
     ("Alt", "Alt"),
     ("Ctrl + Alt", "Ctrl + Alt"),
@@ -418,12 +423,18 @@ impl SettingsApp {
                 }
                 Action::Preview(status) => {
                     self.auto_preview_at = None;
-                    self.preview.show(
-                        &self.settings,
-                        self.tray_preview.desktop_name(),
-                        status,
-                        Some(2200),
-                    );
+                    if status {
+                        let (idx, total, name) = self.tray_preview.desktop_info();
+                        self.preview
+                            .show_status(&self.settings, idx, total, name, Some(2200));
+                    } else {
+                        self.preview.show(
+                            &self.settings,
+                            self.tray_preview.desktop_name(),
+                            false,
+                            Some(2200),
+                        );
+                    }
                 }
                 Action::Capture(key) => {
                     self.capture = None;
@@ -501,6 +512,10 @@ impl SettingsApp {
                 || self.settings.bool("feature.useHotKeyToMoveWindowForward")
                 || self.settings.bool("feature.useHotKeyToMoveWindowBackward");
         }
+        if key == "theme.status.accentColors" {
+            return self.settings.bool("feature.showDesktopStatusOverlay")
+                && self.settings.bool("theme.status.accentBar");
+        }
         let parent = if key.starts_with("theme.overlay.") {
             Some("feature.showDesktopSwitchOverlay")
         } else if key.starts_with("theme.status.") {
@@ -518,6 +533,7 @@ impl SettingsApp {
                 "feature.useHotKeyToMoveWindowToDesktopNumber",
                 "feature.useHotKeyToMoveWindowForward",
                 "feature.useHotKeyToMoveWindowBackward",
+                "feature.useHotKeyToPinWindow",
             ]
             .into_iter()
             .find(|p| key.strip_prefix(p).is_some_and(|s| s.starts_with('.')))
@@ -802,6 +818,7 @@ impl SettingsApp {
         &mut self,
         ui: &mut egui::Ui,
         key: &'static str,
+        style: SettingRow,
         title: &str,
         description: &str,
     ) {
@@ -816,7 +833,7 @@ impl SettingsApp {
         self.row(
             ui,
             RowMeta {
-                style: Card,
+                style,
                 title,
                 description,
                 key,
@@ -1183,6 +1200,14 @@ impl SettingsApp {
             crate::i18n::text("restore-window-focus"),
             crate::i18n::text("return-to-the-last-active-window-when-you-switch-desktops"),
         );
+        self.choice(
+            ui,
+            "feature.desktopSwitchBoundary",
+            Card,
+            crate::i18n::text("desktop-switch-boundary"),
+            crate::i18n::text("what-happens-when-switching-past-the-first-or-last-desktop"),
+            &BOUNDARY,
+        );
     }
     fn page_tray(&mut self, ui: &mut egui::Ui) {
         let dark = self.dark();
@@ -1383,6 +1408,29 @@ impl SettingsApp {
                         crate::i18n::text("invert-scroll-wheel"),
                         crate::i18n::text("reverse-the-scroll-wheel-direction"),
                     );
+                    app.toggle(
+                        ui,
+                        "feature.showDesktopStatusOverlay.showCount",
+                        Child,
+                        crate::i18n::text("show-desktop-count"),
+                        crate::i18n::text(
+                            "prefix-the-label-with-the-current-and-total-desktop-count",
+                        ),
+                    );
+                    app.toggle(
+                        ui,
+                        "theme.status.accentBar",
+                        Child,
+                        crate::i18n::text("desktop-accent-color"),
+                        crate::i18n::text("show-a-color-bar-for-each-desktop"),
+                    );
+                    app.text_setting(
+                        ui,
+                        "theme.status.accentColors",
+                        Child,
+                        crate::i18n::text("accent-colors"),
+                        crate::i18n::text("comma-separated-colors-or-name-color-overrides"),
+                    );
                 } else {
                     app.number(
                         ui,
@@ -1553,6 +1601,13 @@ impl SettingsApp {
             crate::i18n::text("follow-moved-window"),
             crate::i18n::text("switch-to-the-target-desktop-after-moving-a-window"),
         );
+        self.shortcut(
+            ui,
+            "feature.useHotKeyToPinWindow",
+            "feature.useHotKeyToPinWindow.hotkey",
+            crate::i18n::text("pin-window-to-all-desktops"),
+            crate::i18n::text("show-or-hide-the-active-window-on-every-desktop"),
+        );
     }
     fn page_advanced(&mut self, ui: &mut egui::Ui) {
         self.row(
@@ -1575,18 +1630,21 @@ impl SettingsApp {
         self.text_setting(
             ui,
             "theme.icons.font",
+            Card,
             crate::i18n::text("tray-font"),
             crate::i18n::text("the-font-used-for-desktop-numbers"),
         );
         self.text_setting(
             ui,
             "theme.overlay.font",
+            Card,
             crate::i18n::text("notification-font"),
             crate::i18n::text("the-font-used-for-switch-notifications"),
         );
         self.text_setting(
             ui,
             "theme.status.font",
+            Card,
             crate::i18n::text("status-font"),
             crate::i18n::text("the-font-used-for-the-permanent-label"),
         );
