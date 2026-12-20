@@ -313,7 +313,11 @@ impl TrayAnimation {
         // Hidden icons flyout.
         if scene.flyout > 0.01 {
             let flyout_rect = rc(FLYOUT.0, FLYOUT.1, FLYOUT.2, FLYOUT.3);
-            painter.rect_filled(flyout_rect, radius(8.0), with_alpha(flyout_bg, scene.flyout));
+            painter.rect_filled(
+                flyout_rect,
+                radius(8.0),
+                with_alpha(flyout_bg, scene.flyout),
+            );
             painter.rect_stroke(
                 flyout_rect,
                 radius(8.0),
@@ -497,7 +501,10 @@ mod tests {
             pixel(6, 20),
             egui::Color32::from_rgba_premultiplied(255, 255, 255, 255)
         );
-        assert_eq!([pixel(1, 20).r(), pixel(1, 20).g(), pixel(1, 20).b()], [0, 0, 0]);
+        assert_eq!(
+            [pixel(1, 20).r(), pixel(1, 20).g(), pixel(1, 20).b()],
+            [0, 0, 0]
+        );
         assert_eq!(pixel(27, 0).a(), 0);
     }
 }

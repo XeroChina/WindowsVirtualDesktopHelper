@@ -200,34 +200,32 @@ impl EditorWindow {
                         if !status.is_empty() {
                             ui.label(egui::RichText::new(status).size(12.5).weak());
                         }
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                let accent = ui.visuals().selection.bg_fill;
-                                let save_btn = egui::Button::new(
-                                    egui::RichText::new(crate::i18n::text("save-ctrl-s"))
-                                        .color(if dirty {
-                                            egui::Color32::WHITE
-                                        } else {
-                                            ui.visuals().weak_text_color()
-                                        }),
-                                )
-                                .fill(if dirty {
-                                    accent
-                                } else {
-                                    ui.visuals().widgets.inactive.weak_bg_fill
-                                })
-                                .min_size(egui::vec2(116.0, 30.0));
-                                if ui.add_enabled(dirty, save_btn).clicked() {
-                                    want_save = true;
-                                }
-                                let close_btn = egui::Button::new(crate::i18n::text("close"))
-                                    .min_size(egui::vec2(84.0, 30.0));
-                                if ui.add(close_btn).clicked() {
-                                    want_close = true;
-                                }
-                            },
-                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let accent = ui.visuals().selection.bg_fill;
+                            let save_btn = egui::Button::new(
+                                egui::RichText::new(crate::i18n::text("save-ctrl-s")).color(
+                                    if dirty {
+                                        egui::Color32::WHITE
+                                    } else {
+                                        ui.visuals().weak_text_color()
+                                    },
+                                ),
+                            )
+                            .fill(if dirty {
+                                accent
+                            } else {
+                                ui.visuals().widgets.inactive.weak_bg_fill
+                            })
+                            .min_size(egui::vec2(116.0, 30.0));
+                            if ui.add_enabled(dirty, save_btn).clicked() {
+                                want_save = true;
+                            }
+                            let close_btn = egui::Button::new(crate::i18n::text("close"))
+                                .min_size(egui::vec2(84.0, 30.0));
+                            if ui.add(close_btn).clicked() {
+                                want_close = true;
+                            }
+                        });
                     });
                 });
             egui::CentralPanel::default()

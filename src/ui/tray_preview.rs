@@ -94,7 +94,10 @@ impl Preview {
                     .into_iter()
                     .map(|(id, label, enabled)| {
                         let pixels = tray::pixels(&label, settings, enabled, id >= 3, self.metrics);
-                        (id, color_image(self.metrics.size, self.metrics.size, &pixels))
+                        (
+                            id,
+                            color_image(self.metrics.size, self.metrics.size, &pixels),
+                        )
                     })
                     .collect::<Vec<_>>()
             })
@@ -229,10 +232,8 @@ impl Preview {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         for (_, tex) in &self.icon_textures {
-                            let (cell, _) = ui.allocate_exact_size(
-                                egui::vec2(32.0, 32.0),
-                                egui::Sense::hover(),
-                            );
+                            let (cell, _) = ui
+                                .allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
                             let icon_rect =
                                 egui::Rect::from_center_size(cell.center(), egui::vec2(size, size));
                             ui.painter().image(

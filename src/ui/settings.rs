@@ -126,7 +126,10 @@ impl SystemFonts {
         for (name, files) in candidates {
             for file in files {
                 if let Ok(bytes) = std::fs::read(root.join(file)) {
-                    loaded.push((name.to_string(), Arc::new(egui::FontData::from_owned(bytes))));
+                    loaded.push((
+                        name.to_string(),
+                        Arc::new(egui::FontData::from_owned(bytes)),
+                    ));
                     break;
                 }
             }
@@ -397,15 +400,16 @@ impl SettingsApp {
                     self.flush();
                     if self.edits.is_empty() {
                         let mut candidate = self.settings.clone();
-                        let result = candidate
-                            .reset(keys.iter().map(String::as_str))
-                            .and_then(|()| {
-                                super::settings_process::reset(
-                                    &candidate,
-                                    self.parent as HWND,
-                                    &keys,
-                                )
-                            });
+                        let result =
+                            candidate
+                                .reset(keys.iter().map(String::as_str))
+                                .and_then(|()| {
+                                    super::settings_process::reset(
+                                        &candidate,
+                                        self.parent as HWND,
+                                        &keys,
+                                    )
+                                });
                         match result {
                             Ok(()) => self.accept(candidate),
                             Err(error) => self.error = error,
@@ -590,9 +594,7 @@ impl SettingsApp {
                     ui.set_min_width(max_text_w);
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(meta.title)
-                                .size(14.0)
-                                .color(text_color),
+                            egui::RichText::new(meta.title).size(14.0).color(text_color),
                         )
                         .wrap(),
                     );
@@ -838,10 +840,8 @@ impl SettingsApp {
                             for (i, label) in labels.iter().enumerate() {
                                 if ui.selectable_label(selected == Some(i), *label).clicked() {
                                     let val = crate::settings::SIZES[i];
-                                    let many = keys
-                                        .iter()
-                                        .map(|key| (*key, val.to_string()))
-                                        .collect();
+                                    let many =
+                                        keys.iter().map(|key| (*key, val.to_string())).collect();
                                     app.pending_actions.push(Action::SetMany(many));
                                 }
                             }
@@ -938,9 +938,10 @@ impl SettingsApp {
                                     &[("value", format!("{value:.0}").into())],
                                 );
                                 ui.label(egui::RichText::new(text).size(12.0).weak());
-                                let slider = egui::Slider::new(&mut value, 1.0..=maximum.max(value))
-                                    .step_by(1.0)
-                                    .show_value(false);
+                                let slider =
+                                    egui::Slider::new(&mut value, 1.0..=maximum.max(value))
+                                        .step_by(1.0)
+                                        .show_value(false);
                                 if ui.add_sized([200.0, 18.0], slider).changed() {
                                     app.pending_actions.push(Action::SetMany(vec![
                                         (key, format!("{value:.0}")),
@@ -1067,14 +1068,13 @@ impl SettingsApp {
                     } else {
                         app.settings.get(key)
                     };
-                    let mut button = egui::Button::new(egui::RichText::new(label).color(
-                        if recording {
+                    let mut button =
+                        egui::Button::new(egui::RichText::new(label).color(if recording {
                             egui::Color32::WHITE
                         } else {
                             ui.visuals().text_color()
-                        },
-                    ))
-                    .min_size(egui::vec2(150.0, 28.0));
+                        }))
+                        .min_size(egui::vec2(150.0, 28.0));
                     if recording {
                         button = button.fill(ui.visuals().selection.bg_fill);
                     }
@@ -1517,9 +1517,19 @@ impl SettingsApp {
                     badge.min + egui::vec2(26.0, 28.0),
                     egui::vec2(28.0, 22.0),
                 );
-                p.rect_stroke(r1, egui::CornerRadius::same(3), stroke, egui::StrokeKind::Inside);
+                p.rect_stroke(
+                    r1,
+                    egui::CornerRadius::same(3),
+                    stroke,
+                    egui::StrokeKind::Inside,
+                );
                 p.rect_filled(r2, egui::CornerRadius::same(3), accent);
-                p.rect_stroke(r2, egui::CornerRadius::same(3), stroke, egui::StrokeKind::Inside);
+                p.rect_stroke(
+                    r2,
+                    egui::CornerRadius::same(3),
+                    stroke,
+                    egui::StrokeKind::Inside,
+                );
                 ui.label(
                     egui::RichText::new("Windows Virtual Desktop Helper")
                         .size(22.0)
