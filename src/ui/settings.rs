@@ -757,12 +757,9 @@ impl SettingsApp {
             },
             |app, ui| {
                 ui.add_enabled_ui(enabled, |ui| {
-                    let resp = ui.add(
-                        egui::DragValue::new(&mut value)
-                            .range(min.min(value)..=max.max(value))
-                            .speed(10.0),
-                    );
-                    if resp.changed() {
+                    let range = min.min(value)..=max.max(value);
+                    let drag = egui::DragValue::new(&mut value).range(range).speed(10.0);
+                    if ui.add(drag).changed() {
                         app.pending_actions
                             .push(Action::Set(key, format!("{value:.0}")));
                     }
@@ -938,10 +935,10 @@ impl SettingsApp {
                                     &[("value", format!("{value:.0}").into())],
                                 );
                                 ui.label(egui::RichText::new(text).size(12.0).weak());
-                                let slider =
-                                    egui::Slider::new(&mut value, 1.0..=maximum.max(value))
-                                        .step_by(1.0)
-                                        .show_value(false);
+                                let range = 1.0..=maximum.max(value);
+                                let slider = egui::Slider::new(&mut value, range)
+                                    .step_by(1.0)
+                                    .show_value(false);
                                 if ui.add_sized([200.0, 18.0], slider).changed() {
                                     app.pending_actions.push(Action::SetMany(vec![
                                         (key, format!("{value:.0}")),
