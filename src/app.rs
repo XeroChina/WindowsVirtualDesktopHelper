@@ -178,7 +178,7 @@ impl App {
             let result = self
                 .connection
                 .manager()
-                .ok_or(crate::i18n::text("desktop-connection-is-unavailable").into())
+                .ok_or_else(|| crate::i18n::text("desktop-connection-is-unavailable").to_string())
                 .and_then(|m| {
                     m.move_window_to_desktop(target_hwnd, n)?;
                     if follow {
@@ -406,7 +406,9 @@ impl App {
                 let result = self
                     .connection
                     .manager()
-                    .ok_or(crate::i18n::text("desktop-connection-is-unavailable").into())
+                    .ok_or_else(|| {
+                        crate::i18n::text("desktop-connection-is-unavailable").to_string()
+                    })
                     .and_then(DesktopManager::create_desktop);
                 match result {
                     Ok(new_id) => {
@@ -439,7 +441,9 @@ impl App {
                     let result = self
                         .connection
                         .manager()
-                        .ok_or(crate::i18n::text("desktop-connection-is-unavailable").into())
+                        .ok_or_else(|| {
+                            crate::i18n::text("desktop-connection-is-unavailable").to_string()
+                        })
                         .and_then(|m| m.rename_desktop(current_idx, &name));
                     match result {
                         Ok(()) => {
@@ -454,7 +458,9 @@ impl App {
                 let result = self
                     .connection
                     .manager()
-                    .ok_or(crate::i18n::text("desktop-connection-is-unavailable").into())
+                    .ok_or_else(|| {
+                        crate::i18n::text("desktop-connection-is-unavailable").to_string()
+                    })
                     .and_then(|m| m.remove_desktop(current_idx));
                 match result {
                     Ok(()) => {
