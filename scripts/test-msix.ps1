@@ -30,8 +30,8 @@ try {
     if($ExpectedPublisherDisplayName -and $manifest.Package.Properties.PublisherDisplayName -ne $ExpectedPublisherDisplayName) {throw 'Publisher display name mismatch'}
     if($ExpectedDisplayName -and $manifest.Package.Properties.DisplayName -ne $ExpectedDisplayName) {throw 'Display name mismatch'}
     if($manifest.Package.Applications.Application.Executable -ne 'WindowsVirtualDesktopHelper.exe') {throw 'Wrong executable'}
-    $runtime = @($manifest.Package.Dependencies.PackageDependency) | Where-Object { $_.Name -eq 'Microsoft.WindowsAppRuntime.2' }
-    if ($runtime) { throw 'Unexpected WindowsAppRuntime dependency' }
+    $runtime = @($manifest.SelectNodes('//*[local-name()="PackageDependency" and @Name="Microsoft.WindowsAppRuntime.2"]'))
+    if ($runtime.Count -gt 0) { throw 'Unexpected WindowsAppRuntime dependency' }
     $stream=$zip.GetEntry('WindowsVirtualDesktopHelper.exe').Open()
     $bytes=New-Object System.IO.MemoryStream
     try {$stream.CopyTo($bytes);$pe=$bytes.ToArray()} finally {$stream.Dispose();$bytes.Dispose()}
