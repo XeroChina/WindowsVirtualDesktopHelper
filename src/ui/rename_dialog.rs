@@ -343,6 +343,6 @@ pub fn prompt(current: &str, dark: bool) -> Option<String> {
         if IsWindow(hwnd) != 0 {
             DestroyWindow(hwnd);
         }
-        result.borrow_mut().take()
+        result.take()
     }
 }
