@@ -221,10 +221,18 @@ pub fn icon_specs(s: &Settings, snap: &Snapshot) -> Vec<(u32, String, bool)> {
         let can_prev = index > 0 || (boundary == "wrap" && len > 1);
         let can_next = index + 1 < len || (boundary == "wrap" && len > 1) || boundary == "create";
         if !hide || can_prev {
-            icons.push((3, s.get("feature.showPrevNextIcons.prevChar").into(), can_prev));
+            icons.push((
+                3,
+                s.get("feature.showPrevNextIcons.prevChar").into(),
+                can_prev,
+            ));
         }
         if !hide || can_next {
-            icons.push((4, s.get("feature.showPrevNextIcons.nextChar").into(), can_next));
+            icons.push((
+                4,
+                s.get("feature.showPrevNextIcons.nextChar").into(),
+                can_next,
+            ));
         }
     }
     if icons.is_empty() {

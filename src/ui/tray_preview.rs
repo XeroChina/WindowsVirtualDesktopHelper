@@ -175,13 +175,8 @@ impl Preview {
             } else {
                 name.to_string()
             };
-            let pixels = super::overlay::preview_pixels(
-                &appearance,
-                &label,
-                w,
-                h,
-                dpi_scale * raster_scale,
-            );
+            let pixels =
+                super::overlay::preview_pixels(&appearance, &label, w, h, dpi_scale * raster_scale);
             let image = color_image(w, h, &pixels);
             let name = if status {
                 "overlay_preview_status"
