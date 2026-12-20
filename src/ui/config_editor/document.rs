@@ -22,6 +22,7 @@ impl Document {
             base: settings.clone(),
         }
     }
+    #[cfg(test)]
     pub fn edit(&mut self, text: String) {
         // Keep the exact native string for controlled TextBox reconciliation.
         self.text = text;
