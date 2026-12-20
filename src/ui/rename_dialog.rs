@@ -1,5 +1,9 @@
 //! Lightweight DPI-scaled Win32 modal input dialog for renaming a virtual desktop.
 use crate::platform::{desktop::normalize_desktop_name, wide};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
@@ -25,8 +29,8 @@ struct DialogState {
     bg_color: u32,
     edit_color: u32,
     fg_color: u32,
-    result: Option<String>,
-    done: bool,
+    result: Rc<RefCell<Option<String>>>,
+    done: Rc<Cell<bool>>,
 }
 
 impl Drop for DialogState {
@@ -97,16 +101,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isiz
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, w, l);
     }
-    let state = &mut *ptr;
     match msg {
         WM_COMMAND => {
             let id = w & 0xffff;
             if id == ID_OK {
-                let raw = read_edit_text(state.edit);
+                let (edit, done, result) = {
+                    let state = &*ptr;
+                    (state.edit, Rc::clone(&state.done), Rc::clone(&state.result))
+                };
+                let raw = read_edit_text(edit);
                 match normalize_desktop_name(&raw) {
                     Ok(name) => {
-                        state.result = Some(name);
-                        state.done = true;
+                        *result.borrow_mut() = Some(name);
+                        done.set(true);
                         DestroyWindow(hwnd);
                     }
                     Err(err) => {
@@ -116,13 +123,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isiz
                             wide(crate::i18n::text("rename-desktop")).as_ptr(),
                             MB_OK | MB_ICONWARNING,
                         );
-                        SetFocus(state.edit);
+                        SetFocus(edit);
                     }
                 }
                 0
             } else if id == ID_CANCEL {
-                state.result = None;
-                state.done = true;
+                let state = &*ptr;
+                *state.result.borrow_mut() = None;
+                state.done.set(true);
                 DestroyWindow(hwnd);
                 0
             } else {
@@ -130,33 +138,37 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isiz
             }
         }
         WM_CLOSE => {
-            state.result = None;
-            state.done = true;
+            let state = &*ptr;
+            *state.result.borrow_mut() = None;
+            state.done.set(true);
             DestroyWindow(hwnd);
             0
         }
         WM_ERASEBKGND => {
             let mut r = std::mem::zeroed();
             GetClientRect(hwnd, &mut r);
-            FillRect(w as HDC, &r, state.bg_brush);
+            FillRect(w as HDC, &r, (*ptr).bg_brush);
             1
         }
-        WM_CTLCOLORDLG => state.bg_brush as isize,
+        WM_CTLCOLORDLG => (*ptr).bg_brush as isize,
         WM_CTLCOLORSTATIC => {
+            let state = &*ptr;
             let dc = w as HDC;
             SetTextColor(dc, state.fg_color);
             SetBkColor(dc, state.bg_color);
             state.bg_brush as isize
         }
         WM_CTLCOLOREDIT => {
+            let state = &*ptr;
             let dc = w as HDC;
             SetTextColor(dc, state.fg_color);
             SetBkColor(dc, state.edit_color);
             state.edit_brush as isize
         }
         WM_NCDESTROY => {
-            state.done = true;
+            (*ptr).done.set(true);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Box::from_raw(ptr));
             DefWindowProcW(hwnd, msg, w, l)
         }
         _ => DefWindowProcW(hwnd, msg, w, l),
@@ -205,7 +217,9 @@ pub fn prompt(current: &str, dark: bool) -> Option<String> {
             prompt_text,
             CLEARTYPE_QUALITY,
         );
-        let mut state = DialogState {
+        let done = Rc::new(Cell::new(false));
+        let result = Rc::new(RefCell::new(None));
+        let state_ptr = Box::into_raw(Box::new(DialogState {
             edit: std::ptr::null_mut(),
             font,
             bg_brush: CreateSolidBrush(bg_color),
@@ -213,9 +227,9 @@ pub fn prompt(current: &str, dark: bool) -> Option<String> {
             bg_color,
             edit_color,
             fg_color,
-            result: None,
-            done: false,
-        };
+            result: Rc::clone(&result),
+            done: Rc::clone(&done),
+        }));
 
         let hwnd = CreateWindowExW(
             ex_style,
@@ -229,9 +243,10 @@ pub fn prompt(current: &str, dark: bool) -> Option<String> {
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             instance,
-            (&mut state as *mut DialogState).cast(),
+            state_ptr.cast(),
         );
         if hwnd.is_null() {
+            drop(Box::from_raw(state_ptr));
             return None;
         }
         super::settings_process::set_caption_icons(hwnd);
@@ -299,10 +314,11 @@ pub fn prompt(current: &str, dark: bool) -> Option<String> {
             std::ptr::null(),
         );
 
-        state.edit = edit;
+        (*state_ptr).edit = edit;
+        let font_handle = (*state_ptr).font;
         for ctrl in [label, edit, ok_btn, cancel_btn] {
-            if !ctrl.is_null() && !state.font.is_null() {
-                SendMessageW(ctrl, WM_SETFONT, state.font as usize, 1);
+            if !ctrl.is_null() && !font_handle.is_null() {
+                SendMessageW(ctrl, WM_SETFONT, font_handle as usize, 1);
             }
         }
         ShowWindow(hwnd, SW_SHOWNORMAL);
@@ -311,7 +327,7 @@ pub fn prompt(current: &str, dark: bool) -> Option<String> {
         SendMessageW(edit, EM_SETSEL_MSG, 0, -1);
 
         let mut msg: MSG = std::mem::zeroed();
-        while !state.done {
+        while !done.get() {
             let ret = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
             if ret <= 0 {
                 if ret == 0 {
@@ -327,6 +343,6 @@ pub fn prompt(current: &str, dark: bool) -> Option<String> {
         if IsWindow(hwnd) != 0 {
             DestroyWindow(hwnd);
         }
-        state.result.take()
+        result.borrow_mut().take()
     }
 }

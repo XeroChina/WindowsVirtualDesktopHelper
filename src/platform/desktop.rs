@@ -62,8 +62,8 @@ impl HString {
             if module.is_null() {
                 return Err(std::io::Error::last_os_error().to_string());
             }
-            let create_proc = GetProcAddress(module, b"WindowsCreateString\0".as_ptr());
-            let delete_proc = GetProcAddress(module, b"WindowsDeleteString\0".as_ptr());
+            let create_proc = GetProcAddress(module, c"WindowsCreateString".as_ptr().cast());
+            let delete_proc = GetProcAddress(module, c"WindowsDeleteString".as_ptr().cast());
             let (Some(create_proc), Some(delete_proc)) = (create_proc, delete_proc) else {
                 FreeLibrary(module);
                 return Err(crate::i18n::text("desktop-operation-unsupported").into());
