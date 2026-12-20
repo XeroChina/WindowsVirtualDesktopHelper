@@ -37,6 +37,7 @@
 
 ## Fixes
 * Smooth uneven edges on tray numbers, initials, and arrows at Windows display scaling levels.
+* Fix a startup hang where the app stayed running with no window or tray icon before loading settings or writing logs.
 
 # v3.0.2
 

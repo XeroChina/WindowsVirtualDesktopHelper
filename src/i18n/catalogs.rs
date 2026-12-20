@@ -137,20 +137,25 @@ fn read_catalog(path: &Path) -> Result<Catalog, String> {
     catalog(&locale, name, &source, true)
 }
 
-pub(super) fn installed() -> Vec<Catalog> {
-    // Unit tests never discover or depend on the user's personal files.
-    if cfg!(test) {
-        return embedded();
-    }
+fn installed_directories() -> Vec<PathBuf> {
     let mut directories = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(directory) = exe.parent() {
             directories.push(directory.to_path_buf());
         }
     }
-    if let Ok(data) = crate::platform::data_dir() {
+    if let Some(data) = crate::platform::data_dir_path() {
         directories.push(data);
     }
+    directories
+}
+
+pub(super) fn installed() -> Vec<Catalog> {
+    // Unit tests never discover or depend on the user's personal files.
+    if cfg!(test) {
+        return embedded();
+    }
+    let directories = installed_directories();
     let (catalogs, diagnostics) = discover(&directories);
     for diagnostic in diagnostics {
         crate::platform::log(&diagnostic);
@@ -265,5 +270,14 @@ mod tests {
             catalogs.iter().find(|c| c.locale == "fr").unwrap().plain["general"],
             "Général"
         );
+    }
+    #[test]
+    fn installed_directories_do_not_require_i18n_initialization() {
+        let directories = installed_directories();
+        assert!(!directories.is_empty());
+        if !crate::platform::registry::packaged() {
+            assert_eq!(directories.len(), 2);
+            assert_eq!(directories[1], directories[0].join("Data"));
+        }
     }
 }
