@@ -105,7 +105,10 @@ pub const DEFAULTS: &[(&str, &str)] = &[
         "feature.useHotKeyToMoveWindowToDesktopNumber.useFunctionKeys",
         "false",
     ),
-    ("feature.useHotKeyToMoveWindowToDesktopNumber.follow", "false"),
+    (
+        "feature.useHotKeyToMoveWindowToDesktopNumber.follow",
+        "false",
+    ),
     ("feature.useHotKeyToMoveWindowForward", "false"),
     (
         "feature.useHotKeyToMoveWindowForward.hotkey",

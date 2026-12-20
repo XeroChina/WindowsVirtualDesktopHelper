@@ -472,7 +472,11 @@ mod tests {
         for profile in PROFILES {
             assert_eq!(profile.move_view, 4, "{}", profile.name);
             assert!(profile.create_slot >= 10, "{}", profile.name);
-            assert!(profile.remove_slot > profile.create_slot, "{}", profile.name);
+            assert!(
+                profile.remove_slot > profile.create_slot,
+                "{}",
+                profile.name
+            );
             if let Some(rename) = profile.rename_slot {
                 assert!(rename > profile.remove_slot, "{}", profile.name);
             }

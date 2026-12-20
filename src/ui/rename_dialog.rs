@@ -135,6 +135,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isiz
             DestroyWindow(hwnd);
             0
         }
+        WM_ERASEBKGND => {
+            let mut r = std::mem::zeroed();
+            GetClientRect(hwnd, &mut r);
+            FillRect(w as HDC, &r, state.bg_brush);
+            1
+        }
         WM_CTLCOLORDLG => state.bg_brush as isize,
         WM_CTLCOLORSTATIC => {
             let dc = w as HDC;
@@ -317,6 +323,9 @@ pub fn prompt(current: &str, dark: bool) -> Option<String> {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+        }
+        if IsWindow(hwnd) != 0 {
+            DestroyWindow(hwnd);
         }
         state.result.take()
     }

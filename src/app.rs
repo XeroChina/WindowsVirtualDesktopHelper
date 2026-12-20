@@ -679,13 +679,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isiz
         // dispatch releases its borrow; never alias mutable application state.
         if matches!(
             msg,
-            0x8001..=0x8004
-                | ui::overlay::STATUS_MENU
-                | ui::overlay::STATUS_WHEEL
-                | WM_HOTKEY
-                | WM_SETTINGCHANGE
-                | WM_THEMECHANGED
-                | WM_DISPLAYCHANGE
+            0x8001
+                ..=0x8004
+                    | ui::overlay::STATUS_MENU
+                    | ui::overlay::STATUS_WHEEL
+                    | WM_HOTKEY
+                    | WM_SETTINGCHANGE
+                    | WM_THEMECHANGED
+                    | WM_DISPLAYCHANGE
         ) || msg >= 0xc000
             || (msg == WM_TIMER && matches!(w, CONNECTION_RETRY | TRAY_RETRY))
         {
