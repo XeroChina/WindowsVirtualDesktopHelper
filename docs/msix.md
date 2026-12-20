@@ -10,7 +10,7 @@ Build a native MSIX and portable ZIP with the Windows SDK's MakeAppx tool:
 
 Requirements: Rust 1.95+ MSVC toolchain, Visual Studio C++ Build Tools (including the target architecture tools), Windows SDK, PowerShell 5.1 or later. No Visual Studio Installer Projects extension or .NET development workload is needed. `VERSION.md` is the version source (`Cargo.toml` must match; `scripts\check.ps1` verifies it); MSIX appends a fourth zero component.
 
-The manifest declares Microsoft.WindowsAppRuntime.2 >= 2.4.0.0 and Windows 11 build 22000 as minimum. Portable users must install the matching-architecture [Windows App Runtime](https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads) separately. Framework deployment and signed package installation must be tested on a clean machine before release.
+The manifest targets Windows 11 build 22000 as minimum and requires no external runtime packages (no Windows App Runtime dependency). Signed package installation must be tested on a clean machine before release.
 
 Outputs in `dist/`:
 

@@ -256,7 +256,7 @@ to reverse engineer the APIs and their undocumented COM CLSIDs - which is tediou
 This is why the maintainers are reluctant to add too many other features, because it's enough of a task to keep
 up with all the Windows updates for the basic features.
 
-The app uses Rust and native Windows APIs for the tray icons, overlays, and hotkeys. Settings uses WinUI 3 and opens in a separate process only when needed. See [Architecture](docs/architecture.md) for more details.
+The app uses Rust and native Windows APIs for the tray icons, overlays, and hotkeys. Settings uses pure Rust `eframe`/`egui` with no external runtime dependencies and opens in a separate process only when needed. See [Architecture](docs/architecture.md) for more details.
 
 
 
@@ -291,7 +291,7 @@ Try the partial [Esperanto example](examples/translations/eo.ftl), which demonst
 
 ### Dependencies
 
-The app uses ``windows-sys`` for Windows APIs, ``windows-reactor`` for WinUI 3 Settings, and ``uuid`` for stable identifiers. Release builds ship as a single native executable, with Settings using the Windows App Runtime listed above. Third-party notices are in [licenses/](licenses/).
+The app uses ``windows-sys`` for Windows APIs, ``eframe`` / ``egui`` for Settings, and ``uuid`` for stable identifiers. Release builds ship as a single standalone native executable with no external runtime dependency. Third-party notices are in [licenses/](licenses/).
 
 ### The Hunt for CLSIDs
 

@@ -45,6 +45,5 @@
                 }
             }
         }
-    },
-    "notes": "Settings requires Microsoft Windows App Runtime 2.4 or later (matching architecture). Install it from https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads or use: winget install --id Microsoft.WindowsAppRuntime.2 --exact --source winget"
+    }
 }

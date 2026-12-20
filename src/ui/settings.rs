@@ -1,25 +1,31 @@
-//! Actual WinUI 3 / Fluent controls, hosted only while Settings is open.
+//! Pure Rust egui/eframe Settings UI, hosted only while Settings is open.
 use crate::{
     platform::registry,
     settings::{Settings, DEFAULTS},
 };
-use std::collections::BTreeMap;
-use windows_reactor::*;
-use windows_sys::Win32::Foundation::HWND;
+use eframe::egui;
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{mpsc, Arc},
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{Foundation::HWND, System::Com::*};
 
-enum SettingRow<'a> {
-    Card(&'a str),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingRow {
+    Card,
     Child,
 }
 use SettingRow::{Card, Child};
 
-const PAGES: [(&str, &str, &str); 6] = [
-    ("general", "general", "\u{E713}"),
-    ("tray", "tray-icons", "\u{E9D9}"),
-    ("overlays", "desktop-overlays", "\u{E7F4}"),
-    ("hotkeys", "keyboard-shortcuts", "\u{E765}"),
-    ("advanced", "advanced", "\u{E90F}"),
-    ("about", "about", "\u{E946}"),
+const PAGES: [(&str, &str); 6] = [
+    ("general", "general"),
+    ("tray", "tray-icons"),
+    ("overlays", "desktop-overlays"),
+    ("hotkeys", "keyboard-shortcuts"),
+    ("advanced", "advanced"),
+    ("about", "about"),
 ];
 const POS: [(&str, &str); 9] = [
     ("topleft", "top-left"),
@@ -37,174 +43,264 @@ const THEME: [(&str, &str); 3] = [
     ("light", "light"),
     ("dark", "dark"),
 ];
+const MODIFIERS: [(&str, &str); 5] = [
+    ("Alt", "Alt"),
+    ("Ctrl + Alt", "Ctrl + Alt"),
+    ("Ctrl + Shift", "Ctrl + Shift"),
+    ("Win + Alt", "Win + Alt"),
+    ("Ctrl + Alt + Shift", "Ctrl + Alt + Shift"),
+];
+const SYMBOL_PAIRS: [(&str, &str, &str); 5] = [
+    ("\u{2039}", "\u{203a}", "chevrons"),
+    ("\u{2190}", "\u{2192}", "arrows"),
+    ("\u{25c0}", "\u{25b6}", "triangles"),
+    ("\u{00ab}", "\u{00bb}", "double-chevrons"),
+    ("<", ">", "angles"),
+];
 
-enum Message {
-    Page(Option<String>),
+enum UiEvent {
+    RefreshTray(super::tray_preview::Refresh),
+    ShowAbout,
+    Captured(Option<String>),
+}
+
+enum Action {
     Set(&'static str, String),
-    Edit(String, String),
-    Flush(u64),
     SetMany(Vec<(&'static str, String)>),
     Reset(Vec<String>),
-    Link(&'static str),
-    Log,
     Preview(bool),
-    SchedulePreview(u64),
-    AutoPreview(u64),
+    Capture(&'static str),
     OpenEditor,
-    EditorSaved(Settings),
     Folder,
     Startup,
-    Dismiss,
-    Capture(&'static str),
-    Captured(Option<String>),
-    Size(WindowSize),
-    Pane(bool),
-    Caption,
-    RefreshTray(super::tray_preview::Refresh),
+    Log,
+    Link(&'static str),
+    Page(&'static str),
 }
-struct SettingsUi {
-    sender: LocalSender<Message>,
+
+struct RowMeta<'a> {
+    style: SettingRow,
+    title: &'a str,
+    description: &'a str,
+    key: &'a str,
+    enabled: bool,
+}
+
+struct OverlaySpec<'a> {
+    status: bool,
+    title: &'a str,
+    feature: &'static str,
+    position: &'static str,
+    all_monitors: &'static str,
+    animate: &'static str,
+    translucent: &'static str,
+    border: &'static str,
+    corners: &'static str,
+    dimensions: &'static [&'static str],
+    custom_key: &'static str,
+    text_size: &'static [&'static str],
+    offset: &'static str,
+}
+
+struct SystemFonts {
+    loaded: Vec<(String, Arc<egui::FontData>)>,
+    locale: String,
+}
+
+impl SystemFonts {
+    fn load() -> Self {
+        let root = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("Fonts");
+        let candidates: [(&str, &[&str]); 7] = [
+            ("segoeui", &["segoeui.ttf"]),
+            ("msyh", &["msyh.ttc", "msyh.ttf"]),
+            ("msjh", &["msjh.ttc", "msjh.ttf"]),
+            ("yugothic", &["YuGothM.ttc", "YuGothR.ttc", "meiryo.ttc"]),
+            ("malgun", &["malgun.ttf"]),
+            ("seguisym", &["seguisym.ttf"]),
+            ("consola", &["consola.ttf"]),
+        ];
+        let mut loaded = Vec::new();
+        for (name, files) in candidates {
+            for file in files {
+                if let Ok(bytes) = std::fs::read(root.join(file)) {
+                    loaded.push((name.to_string(), Arc::new(egui::FontData::from_owned(bytes))));
+                    break;
+                }
+            }
+        }
+        Self {
+            loaded,
+            locale: String::new(),
+        }
+    }
+    fn apply_if_needed(&mut self, ctx: &egui::Context) {
+        let locale = crate::i18n::locale();
+        if self.locale == locale {
+            return;
+        }
+        let mut fonts = egui::FontDefinitions::default();
+        let has = |name: &str| self.loaded.iter().any(|(n, _)| n == name);
+        for (name, data) in &self.loaded {
+            fonts.font_data.insert(name.clone(), data.clone());
+        }
+        let cjk = {
+            let normalized = locale.replace('_', "-");
+            if normalized.starts_with("ja") {
+                ["yugothic", "msyh", "msjh", "malgun"]
+            } else if normalized.starts_with("ko") {
+                ["malgun", "msyh", "msjh", "yugothic"]
+            } else if normalized.starts_with("zh-Hant")
+                || normalized.starts_with("zh-TW")
+                || normalized.starts_with("zh-HK")
+                || normalized.starts_with("zh-MO")
+            {
+                ["msjh", "msyh", "yugothic", "malgun"]
+            } else {
+                ["msyh", "msjh", "yugothic", "malgun"]
+            }
+        };
+        let proportional = fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default();
+        let mut front = Vec::new();
+        if has("segoeui") {
+            front.push("segoeui".to_string());
+        }
+        for name in cjk {
+            if has(name) {
+                front.push(name.to_string());
+            }
+        }
+        if has("seguisym") {
+            front.push("seguisym".to_string());
+        }
+        for (idx, name) in front.into_iter().enumerate() {
+            proportional.insert(idx, name);
+        }
+        let monospace = fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default();
+        let mut mono_front = Vec::new();
+        if has("consola") {
+            mono_front.push("consola".to_string());
+        }
+        for name in cjk {
+            if has(name) {
+                mono_front.push(name.to_string());
+            }
+        }
+        for (idx, name) in mono_front.into_iter().enumerate() {
+            monospace.insert(idx, name);
+        }
+        ctx.set_fonts(fonts);
+        self.locale = locale.to_string();
+    }
+}
+
+struct SettingsApp {
     settings: Settings,
     parent: usize,
     page: String,
     error: String,
     edits: BTreeMap<String, String>,
-    editor: super::config_editor::Session,
-    pending: Option<ComponentTask>,
-    generation: u64,
-    pending_preview: Option<ComponentTask>,
-    preview_generation: u64,
+    flush_at: Option<Instant>,
+    auto_preview_at: Option<Instant>,
     preview: super::overlay::Overlays,
+    tray_preview: super::tray_preview::Preview,
+    tray_animation: super::tray_animation::TrayAnimation,
+    editor: super::config_editor::EditorWindow,
     capture: Option<super::shortcut_capture::Capture>,
     capture_key: Option<&'static str>,
-    narrow: bool,
-    pane_open: bool,
-    tray_preview: super::tray_preview::Preview,
+    events_tx: mpsc::Sender<UiEvent>,
+    events_rx: mpsc::Receiver<UiEvent>,
+    fonts: SystemFonts,
+    caption_theme: String,
+    caption_locale: String,
+    caption_os_dark: bool,
+    pending_actions: Vec<Action>,
 }
-impl Component for SettingsUi {
-    type Input = Settings;
-    type Message = Message;
-    fn create(input: &Settings, context: &ComponentContext<Self>) -> Self {
-        let sender = context.sender();
+
+impl SettingsApp {
+    fn new(cc: &eframe::CreationContext<'_>, settings: Settings) -> Self {
+        let (events_tx, events_rx) = mpsc::channel();
+        let obs_tx = events_tx.clone();
+        let obs_ctx = cc.egui_ctx.clone();
+        let tray_preview = super::tray_preview::Preview::new(&settings, move |reconnect| {
+            let _ = obs_tx.send(match reconnect {
+                Some(refresh) => UiEvent::RefreshTray(refresh),
+                None => UiEvent::ShowAbout,
+            });
+            obs_ctx.request_repaint();
+        });
+        let mut fonts = SystemFonts::load();
+        fonts.apply_if_needed(&cc.egui_ctx);
+        apply_theme(&cc.egui_ctx, effective_dark(&settings));
+        let page = PAGES
+            .iter()
+            .find(|p| p.0 == settings.get("ui-page"))
+            .map_or("general", |p| p.0)
+            .to_string();
+        let parent = settings.get("ui-parent").parse().unwrap_or(0);
         Self {
-            sender: context.sender(),
-            tray_preview: super::tray_preview::Preview::new(input, move |reconnect| {
-                sender.send(match reconnect {
-                    Some(reconnect) => Message::RefreshTray(reconnect),
-                    None => Message::Page(Some("about".into())),
-                });
-            }),
-            settings: input.clone(),
-            parent: input.get("ui-parent").parse().unwrap_or(0),
-            page: PAGES
-                .iter()
-                .find(|p| p.0 == input.get("ui-page"))
-                .map_or("general", |p| p.0)
-                .into(),
+            settings,
+            parent,
+            page,
             error: String::new(),
             edits: BTreeMap::new(),
-            editor: super::config_editor::Session::new(input),
-            pending: None,
-            generation: 0,
-            pending_preview: None,
-            preview_generation: 0,
+            flush_at: None,
+            auto_preview_at: None,
             preview: super::overlay::Overlays::new(),
+            tray_preview,
+            tray_animation: super::tray_animation::TrayAnimation::new(),
+            editor: super::config_editor::EditorWindow::new(),
             capture: None,
             capture_key: None,
-            narrow: input.get("ui-width").parse::<f64>().unwrap_or(1080.) < 1000.,
-            pane_open: input.get("ui-width").parse::<f64>().unwrap_or(1080.) >= 1000.,
+            events_tx,
+            events_rx,
+            fonts,
+            caption_theme: String::new(),
+            caption_locale: String::new(),
+            caption_os_dark: false,
+            pending_actions: Vec::new(),
         }
     }
-    fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
-        match message {
-            Message::RefreshTray(reconnect) => self.tray_preview.refresh(&self.settings, reconnect),
-            Message::Page(Some(page)) => {
+    fn drain_events(&mut self) {
+        while let Ok(event) = self.events_rx.try_recv() {
+            match event {
+                UiEvent::RefreshTray(refresh) => {
+                    self.tray_preview.refresh(&self.settings, refresh);
+                    self.tray_animation.invalidate();
+                }
+                UiEvent::ShowAbout => self.switch_page("about"),
+                UiEvent::Captured(value) => {
+                    self.capture = None;
+                    if let (Some(key), Some(value)) = (self.capture_key.take(), value) {
+                        let mut candidate = self.settings.clone();
+                        candidate.set(key, value);
+                        self.commit(candidate);
+                    }
+                }
+            }
+        }
+    }
+    fn tick_timers(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        if let Some(at) = self.flush_at {
+            if now >= at {
                 self.flush();
-                self.tray_preview
-                    .refresh(&self.settings, super::tray_preview::Refresh::Change);
-                self.page = page;
-                if self.narrow {
-                    self.pane_open = false;
-                }
-                self.capture = None;
-                self.capture_key = None;
+            } else {
+                ctx.request_repaint_after(at - now);
             }
-            Message::Page(None) => {}
-            Message::Set(key, value) => {
-                self.flush();
-                if self.settings.get(key) == value {
-                    return;
-                }
-                let mut candidate = self.settings.clone();
-                candidate.set(key, value);
-                self.commit(candidate);
-            }
-            Message::Reset(keys) => {
-                self.flush();
-                if !self.edits.is_empty() {
-                    return;
-                }
-                let mut candidate = self.settings.clone();
-                let result = candidate
-                    .reset(keys.iter().map(String::as_str))
-                    .and_then(|()| {
-                        super::settings_process::reset(&candidate, self.parent as HWND, &keys)
-                    });
-                match result {
-                    Ok(()) => self.accept(candidate),
-                    Err(error) => self.error = error,
-                }
-            }
-            Message::SetMany(values) => {
-                if values
-                    .iter()
-                    .all(|(key, value)| self.settings.get(key) == value)
-                {
-                    return;
-                }
-                self.flush();
-                let mut candidate = self.settings.clone();
-                for (key, value) in values {
-                    candidate.set(key, value);
-                }
-                self.commit(candidate);
-            }
-            Message::Edit(key, value) => {
-                if value == self.settings.get(&key) && !self.edits.contains_key(&key) {
-                    return;
-                }
-                self.edits.insert(key, value);
-                self.schedule(context);
-            }
-            Message::Flush(generation) => {
-                if generation == self.generation {
-                    self.flush();
-                }
-            }
-            Message::Preview(status) => {
-                self.cancel_auto_preview();
-                self.preview.show(
-                    &self.settings,
-                    self.tray_preview.desktop_name(),
-                    status,
-                    Some(2200),
-                );
-            }
-            Message::SchedulePreview(generation) => {
-                if generation == self.preview_generation
-                    && self.settings.bool("feature.showDesktopSwitchOverlay")
-                {
-                    self.pending_preview = Some(context.spawn_background(move |_| {
-                        std::thread::sleep(std::time::Duration::from_millis(500));
-                        Message::AutoPreview(generation)
-                    }));
-                }
-            }
-            Message::AutoPreview(generation) => {
-                if generation == self.preview_generation
-                    && self.settings.bool("feature.showDesktopSwitchOverlay")
-                {
-                    self.pending_preview = None;
+        }
+        if let Some(at) = self.auto_preview_at {
+            if now >= at {
+                self.auto_preview_at = None;
+                if self.settings.bool("feature.showDesktopSwitchOverlay") {
                     let duration = self
                         .settings
                         .int("feature.showDesktopSwitchOverlay.duration");
@@ -215,210 +311,23 @@ impl Component for SettingsUi {
                         Some(if duration == 0 { 2200 } else { duration as u32 }),
                     );
                 }
-            }
-            Message::OpenEditor => {
-                self.flush();
-                if !self.edits.is_empty() || !self.editor.begin_open() {
-                    return;
-                }
-                let input = super::config_editor::Input {
-                    session: self.editor.clone(),
-                    parent: self.parent,
-                    saved: context.sender().callback(Message::EditorSaved),
-                };
-                if !context.open_window(View::component::<super::config_editor::Editor>(input)) {
-                    self.editor.closed();
-                    self.error =
-                        crate::i18n::text("couldn-t-open-the-configuration-editor-try-again")
-                            .into();
-                }
-            }
-            Message::EditorSaved(settings) => self.accept(settings),
-            Message::Link(url) => unsafe {
-                super::open_url(std::ptr::null_mut(), url);
-            },
-            Message::Log => {
-                let path = self.settings.path.with_file_name("app.log");
-                if path.exists() {
-                    unsafe {
-                        super::open_url(std::ptr::null_mut(), &path.to_string_lossy());
-                    }
-                } else {
-                    self.error = crate::i18n::text("no-log-has-been-created-yet").into();
-                }
-            }
-            Message::Folder => super::settings_process::open_folder(&self.settings),
-            Message::Startup => super::settings_process::startup_settings(),
-            Message::Dismiss => self.error.clear(),
-            Message::Capture(key) => {
-                self.capture = None;
-                self.capture_key = Some(key);
-                let sender = context.sender();
-                match super::shortcut_capture::Capture::start(move |value| {
-                    sender.send(Message::Captured(value));
-                }) {
-                    Ok(c) => self.capture = Some(c),
-                    Err(e) => {
-                        self.capture_key = None;
-                        self.error = e;
-                    }
-                }
-            }
-            Message::Captured(value) => {
-                self.capture = None;
-                if let Some(key) = self.capture_key.take() {
-                    if let Some(value) = value {
-                        let mut candidate = self.settings.clone();
-                        candidate.set(key, value);
-                        self.commit(candidate);
-                    }
-                }
-            }
-            Message::Pane(open) => self.pane_open = open,
-            Message::Caption => super::settings_process::update_caption(&self.settings),
-            Message::Size(size) => {
-                let narrow = size.width < 1000.;
-                if self.narrow != narrow {
-                    self.narrow = narrow;
-                    self.pane_open = !narrow;
-                }
-                super::settings_process::update_caption(&self.settings);
+            } else {
+                ctx.request_repaint_after(at - now);
             }
         }
     }
-    fn view(&self, _: &Settings, context: &mut ViewContext<Self>) -> View {
-        context.window_title(crate::i18n::text("settings-virtual-desktop-helper"));
-        context.window_visuals(
-            WindowVisuals::new()
-                .client_size(
-                    self.settings
-                        .get("ui-width")
-                        .parse::<f64>()
-                        .unwrap_or(1080.)
-                        .clamp(680., 1600.),
-                    self.settings
-                        .get("ui-height")
-                        .parse::<f64>()
-                        .unwrap_or(780.)
-                        .clamp(540., 2400.),
-                )
-                .constraints(WindowConstraints {
-                    min_width: Some(680.),
-                    min_height: Some(540.),
-                    ..Default::default()
-                })
-                .backdrop(WindowBackdrop::Mica)
-                .theme(match self.settings.get("general.theme") {
-                    "light" => WindowTheme::Light,
-                    "dark" => WindowTheme::Dark,
-                    _ => WindowTheme::System,
-                }),
-        );
-        context.on_window_size(context.callback(Message::Size));
-        context.on_color_scheme(context.callback(|_: ColorScheme| Message::Caption));
-        let caption_settings = self.settings.clone();
-        context.use_effect(
-            "caption-theme",
-            self.settings.get("general.theme").to_string(),
-            move || {
-                super::settings_process::update_caption(&caption_settings);
-                None
-            },
-        );
-        let nav = PAGES.iter().map(|(key, title, icon)| {
-            (
-                *key,
-                NavigationViewItem::new()
-                    .tag(*key)
-                    .is_selected(self.page == *key)
-                    .slots([
-                        SlotView::new(
-                            NavigationViewItemSlot::Content,
-                            TextBlock::new().text(crate::i18n::text(title)),
-                        ),
-                        SlotView::new(NavigationViewItemSlot::Icon, FontIcon::new().glyph(*icon)),
-                    ]),
-            )
-        });
-        let title = PAGES
-            .iter()
-            .find(|p| p.0 == self.page)
-            .map(|p| crate::i18n::text(p.1))
-            .unwrap_or(crate::i18n::text("general"));
-        let description = match self.page.as_str() {
-            "tray" => crate::i18n::text("know-where-you-are-without-opening-task-view"),
-            "overlays" => crate::i18n::text("choose-when-and-where-desktop-names-appear"),
-            "hotkeys" => crate::i18n::text("move-between-desktops-without-leaving-the-keyboard"),
-            "advanced" => crate::i18n::text("fine-tune-your-setup-and-manage-configuration"),
-            "about" => crate::i18n::text("a-little-more-clarity-for-your-windows-desktops"),
-            _ => crate::i18n::text("make-your-virtual-desktops-feel-like-home"),
-        };
-        let body = match self.page.as_str() {
-            "tray" => self.tray(context),
-            "overlays" => self.overlays(context),
-            "hotkeys" => self.hotkeys(context),
-            "advanced" => self.advanced(context),
-            "about" => self.about(context),
-            _ => self.general(context),
-        };
-        let content = ScrollViewer::new()
-            .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
-            .content(
-                StackPanel::new()
-                    .spacing(20.)
-                    .margin(Thickness::new(28., 20., 32., 32.))
-                    .max_width(920.)
-                    .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .children((
-                        StackPanel::new().spacing(8.).children((
-                            TextBlock::new()
-                                .text(title)
-                                .text_wrapping(TextWrapping::Wrap)
-                                .font_size(28.)
-                                .font_weight(FontWeight::SEMI_BOLD),
-                            description_text(description),
-                        )),
-                        InfoBar::new()
-                            .is_open(!self.error.is_empty())
-                            .severity(InfoBarSeverity::Error)
-                            .title(crate::i18n::text("change-wasn-t-saved"))
-                            .message(&self.error)
-                            .on_closed(context.callback(|()| Message::Dismiss)),
-                        body,
-                    )),
-            );
-        NavigationView::new()
-            .open_pane_length(240.)
-            .pane_display_mode(if self.narrow {
-                NavigationViewPaneDisplayMode::LeftCompact
-            } else {
-                NavigationViewPaneDisplayMode::Left
-            })
-            .is_pane_open(self.pane_open)
-            .on_is_pane_open_changed(context.callback(Message::Pane))
-            .is_settings_visible(false)
-            .is_back_button_visible(NavigationViewBackButtonVisible::Collapsed)
-            .always_show_header(false)
-            .on_selected_tag_changed(context.callback(Message::Page))
-            .slots([
-                SlotView::collection(NavigationViewSlot::MenuItems, nav),
-                SlotView::new(NavigationViewSlot::Content, content),
-                SlotView::new(
-                    NavigationViewSlot::PaneFooter,
-                    TextBlock::new()
-                        .text(if self.pane_open {
-                            concat!("Virtual Desktop Helper ", env!("CARGO_PKG_VERSION"))
-                        } else {
-                            env!("CARGO_PKG_VERSION")
-                        })
-                        .font_size(12.)
-                        .opacity(0.6)
-                        .margin(16.),
-                ),
-            ])
+    fn switch_page(&mut self, page: &str) {
+        if self.page == page {
+            return;
+        }
+        self.flush();
+        self.tray_preview
+            .refresh(&self.settings, super::tray_preview::Refresh::Change);
+        self.tray_animation.invalidate();
+        self.page = page.to_string();
+        self.capture = None;
+        self.capture_key = None;
     }
-}
-impl SettingsUi {
     fn commit(&mut self, candidate: Settings) -> bool {
         match super::settings_process::publish(&candidate, self.parent as HWND) {
             Ok(()) => {
@@ -433,40 +342,20 @@ impl SettingsUi {
     }
     fn accept(&mut self, candidate: Settings) {
         if switch_preview_changed(&self.settings, &candidate) {
-            self.cancel_auto_preview();
             self.preview.clear();
-            self.sender
-                .send(Message::SchedulePreview(self.preview_generation));
+            self.auto_preview_at = Some(Instant::now() + Duration::from_millis(500));
         }
         crate::i18n::configure(candidate.get("general.language"));
         self.settings = candidate;
         self.tray_preview
             .refresh(&self.settings, super::tray_preview::Refresh::Change);
-        super::settings_process::update_caption(&self.settings);
-        self.editor.update(&self.settings);
+        self.tray_animation.invalidate();
+        self.caption_theme.clear();
+        self.caption_locale.clear();
         self.error.clear();
     }
-    fn cancel_auto_preview(&mut self) {
-        self.preview_generation += 1;
-        if let Some(task) = self.pending_preview.take() {
-            task.cancel();
-        }
-    }
-    fn schedule(&mut self, context: &ComponentContext<Self>) {
-        if let Some(task) = self.pending.take() {
-            task.cancel();
-        }
-        self.generation += 1;
-        let generation = self.generation;
-        self.pending = Some(context.spawn_background(move |_| {
-            std::thread::sleep(std::time::Duration::from_millis(600));
-            Message::Flush(generation)
-        }));
-    }
     fn flush(&mut self) {
-        if let Some(task) = self.pending.take() {
-            task.cancel();
-        }
+        self.flush_at = None;
         if self.edits.is_empty() {
             return;
         }
@@ -476,6 +365,100 @@ impl SettingsUi {
         }
         if self.commit(candidate) {
             self.edits.clear();
+        }
+    }
+    fn run_actions(&mut self, ctx: &egui::Context) {
+        let actions = std::mem::take(&mut self.pending_actions);
+        for action in actions {
+            match action {
+                Action::Page(page) => self.switch_page(page),
+                Action::Set(key, value) => {
+                    self.flush();
+                    if self.settings.get(key) != value {
+                        let mut candidate = self.settings.clone();
+                        candidate.set(key, value);
+                        self.commit(candidate);
+                    }
+                }
+                Action::SetMany(values) => {
+                    if values
+                        .iter()
+                        .any(|(key, value)| self.settings.get(key) != value)
+                    {
+                        self.flush();
+                        let mut candidate = self.settings.clone();
+                        for (key, value) in values {
+                            candidate.set(key, value);
+                        }
+                        self.commit(candidate);
+                    }
+                }
+                Action::Reset(keys) => {
+                    self.flush();
+                    if self.edits.is_empty() {
+                        let mut candidate = self.settings.clone();
+                        let result = candidate
+                            .reset(keys.iter().map(String::as_str))
+                            .and_then(|()| {
+                                super::settings_process::reset(
+                                    &candidate,
+                                    self.parent as HWND,
+                                    &keys,
+                                )
+                            });
+                        match result {
+                            Ok(()) => self.accept(candidate),
+                            Err(error) => self.error = error,
+                        }
+                    }
+                }
+                Action::Preview(status) => {
+                    self.auto_preview_at = None;
+                    self.preview.show(
+                        &self.settings,
+                        self.tray_preview.desktop_name(),
+                        status,
+                        Some(2200),
+                    );
+                }
+                Action::Capture(key) => {
+                    self.capture = None;
+                    self.capture_key = Some(key);
+                    let tx = self.events_tx.clone();
+                    let repaint = ctx.clone();
+                    match super::shortcut_capture::Capture::start(move |value| {
+                        let _ = tx.send(UiEvent::Captured(value));
+                        repaint.request_repaint();
+                    }) {
+                        Ok(c) => self.capture = Some(c),
+                        Err(e) => {
+                            self.capture_key = None;
+                            self.error = e;
+                        }
+                    }
+                }
+                Action::OpenEditor => {
+                    self.flush();
+                    if self.edits.is_empty() {
+                        self.editor.open(&self.settings);
+                    }
+                }
+                Action::Folder => super::settings_process::open_folder(&self.settings),
+                Action::Startup => super::settings_process::startup_settings(),
+                Action::Log => {
+                    let path = self.settings.path.with_file_name("app.log");
+                    if path.exists() {
+                        unsafe {
+                            super::open_url(std::ptr::null_mut(), &path.to_string_lossy());
+                        }
+                    } else {
+                        self.error = crate::i18n::text("no-log-has-been-created-yet").into();
+                    }
+                }
+                Action::Link(url) => unsafe {
+                    super::open_url(std::ptr::null_mut(), url);
+                },
+            }
         }
     }
     fn enabled(&self, key: &str) -> bool {
@@ -506,332 +489,373 @@ impl SettingsUi {
         };
         parent.is_none_or(|key| self.settings.bool(key))
     }
-    fn managed(&self, keys: &[&str], supported: bool, control: View) -> View {
+    fn dark(&self) -> bool {
+        effective_dark(&self.settings)
+    }
+    fn managed(
+        &mut self,
+        ui: &mut egui::Ui,
+        keys: &[&str],
+        supported: bool,
+        add_control: impl FnOnce(&mut Self, &mut egui::Ui),
+    ) {
         let overridden = keys
             .iter()
             .any(|key| self.settings.arguments.contains_key(*key));
-        if !overridden && supported {
-            return control;
+        add_control(self, ui);
+        if overridden || !supported {
+            let values = keys
+                .iter()
+                .map(|key| format!("{key}: {}", self.settings.get(key)))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let title = if overridden {
+                crate::i18n::text("set-by-command-line-options")
+            } else {
+                crate::i18n::text("custom-configuration")
+            };
+            let msg = format!(
+                "{}\n{values}",
+                if overridden {
+                    crate::i18n::text(
+                        "reset-restores-the-default-for-this-session-launch-options-apply-again-a",
+                    )
+                } else {
+                    crate::i18n::text(
+                        "edit-this-value-in-advanced-or-reset-it-to-use-the-options-here",
+                    )
+                }
+            );
+            ui.add_space(4.0);
+            let reset_keys: Vec<String> = keys.iter().map(|k| (*k).to_string()).collect();
+            let clicked = info_banner_with_action(ui, title, &msg, crate::i18n::text("reset"));
+            if clicked {
+                self.pending_actions.push(Action::Reset(reset_keys));
+            }
         }
-        let values = keys
-            .iter()
-            .map(|key| format!("{key}: {}", self.settings.get(key)))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let reset_keys = keys
-            .iter()
-            .map(|key| (*key).to_string())
-            .collect::<Vec<_>>();
-        StackPanel::new().spacing(4.).children((
-            control,
-            Border::new().corner_radius(8.).background(ThemeBrush::CardBackground).content(
-                Grid::new().columns([GridLength::STAR, GridLength::Auto]).children((
-                    InfoBar::new().grid_column(0).is_open(true).is_closable(false).severity(InfoBarSeverity::Informational)
-                        .title(if overridden { crate::i18n::text("set-by-command-line-options") } else { crate::i18n::text("custom-configuration") })
-                        .message(format!("{}\n{values}", if overridden { crate::i18n::text("reset-restores-the-default-for-this-session-launch-options-apply-again-a") } else { crate::i18n::text("edit-this-value-in-advanced-or-reset-it-to-use-the-options-here") })),
-                    Button::new().grid_column(1).margin(16.).vertical_alignment(VerticalAlignment::Center)
-                        .automation_name(crate::i18n::text("reset-to-default")).on_click(self.sender.callback(move |()| Message::Reset(reset_keys.clone())))
-                        .content(crate::i18n::text("reset"))
-                ))
-            )
-        ))
     }
     fn row(
-        &self,
-        style: SettingRow<'_>,
-        title: &str,
-        description: &str,
-        key: &str,
-        control: View,
-    ) -> View {
-        self.managed(
-            &[key],
-            true,
-            self.setting_row(style, title, description, key, self.enabled(key), control),
-        )
+        &mut self,
+        ui: &mut egui::Ui,
+        meta: RowMeta<'_>,
+        add_control: impl FnOnce(&mut Self, &mut egui::Ui),
+    ) {
+        let key = meta.key;
+        if key.is_empty() {
+            self.setting_row(ui, meta, add_control);
+        } else {
+            self.managed(ui, &[key], true, |app, ui| {
+                app.setting_row(ui, meta, add_control);
+            });
+        }
     }
     fn setting_row(
-        &self,
-        style: SettingRow<'_>,
-        title: &str,
-        description: &str,
-        key: &str,
-        enabled: bool,
-        control: View,
-    ) -> View {
-        match style {
-            Card(icon) => {
-                card(self.row_content(Some(icon), title, description, key, enabled, control))
+        &mut self,
+        ui: &mut egui::Ui,
+        meta: RowMeta<'_>,
+        add_control: impl FnOnce(&mut Self, &mut egui::Ui),
+    ) {
+        match meta.style {
+            Card => {
+                card_frame(self.dark()).show(ui, |ui| {
+                    self.row_content(ui, &meta, add_control);
+                });
             }
-            Child => Border::new()
-                .padding(Thickness::new(0., 3., 0., 3.))
-                .content(self.row_content(None, title, description, key, enabled, control)),
+            Child => {
+                ui.add_space(3.0);
+                self.row_content(ui, &meta, add_control);
+                ui.add_space(3.0);
+            }
         }
     }
     fn row_content(
-        &self,
-        icon: Option<&str>,
-        title: &str,
-        description: &str,
-        key: &str,
-        enabled: bool,
-        control: View,
-    ) -> View {
-        let is_toggle = DEFAULTS
-            .iter()
-            .any(|(name, value)| *name == key && (*value == "true" || *value == "false"));
-        let stacked = self.narrow && !is_toggle;
-        let controls = Border::new()
-            .grid_column(if stacked { 1 } else { 2 })
-            .grid_row(i32::from(stacked))
-            .margin(if stacked {
-                Thickness::new(0., if icon.is_some() { 12. } else { 4. }, 0., 0.)
-            } else {
-                Thickness::new(16., 0., 0., 0.)
-            })
-            .vertical_alignment(VerticalAlignment::Center)
-            .horizontal_alignment(if stacked {
-                HorizontalAlignment::Left
-            } else {
-                HorizontalAlignment::Right
-            })
-            .content(control);
-        Grid::new()
-            .columns([
-                GridLength::Pixel(if icon.is_some() { 32. } else { 0. }),
-                GridLength::STAR,
-                GridLength::Auto,
-            ])
-            .rows([GridLength::Auto, GridLength::Auto])
-            .column_spacing(if icon.is_some() { 16. } else { 0. })
-            .children((
-                icon.map_or_else(View::empty, |glyph| {
-                    FontIcon::new()
-                        .glyph(glyph)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .into()
-                }),
-                StackPanel::new()
-                    .grid_column(1)
-                    .spacing(if icon.is_some() { 4. } else { 2. })
-                    .opacity(if icon.is_none() && !enabled { 0.65 } else { 1. })
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .children((
-                        TextBlock::new()
-                            .text(title)
-                            .font_size(14.)
-                            .text_wrapping(TextWrapping::Wrap),
-                        if description.is_empty() {
-                            View::empty()
+        &mut self,
+        ui: &mut egui::Ui,
+        meta: &RowMeta<'_>,
+        add_control: impl FnOnce(&mut Self, &mut egui::Ui),
+    ) {
+        let muted = meta.style == Child && !meta.enabled;
+        let text_color = if muted {
+            ui.visuals().weak_text_color()
+        } else {
+            ui.visuals().text_color()
+        };
+        let desc_color = ui.visuals().weak_text_color();
+        ui.horizontal(|ui| {
+            let max_text_w = (ui.available_width() - 220.0).max(120.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(max_text_w, 0.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.set_min_width(max_text_w);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(meta.title)
+                                .size(14.0)
+                                .color(text_color),
+                        )
+                        .wrap(),
+                    );
+                    if !meta.description.is_empty() {
+                        let color = if muted {
+                            desc_color.linear_multiply(0.65)
                         } else {
-                            description_text(description)
-                        },
-                    )),
-                controls,
-            ))
+                            desc_color
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(meta.description)
+                                    .size(12.0)
+                                    .color(color),
+                            )
+                            .wrap(),
+                        );
+                    }
+                },
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                add_control(self, ui);
+            });
+        });
     }
     fn toggle(
-        &self,
-        c: &ViewContext<Self>,
+        &mut self,
+        ui: &mut egui::Ui,
         key: &'static str,
-        style: SettingRow<'_>,
+        style: SettingRow,
         title: &str,
         description: &str,
-    ) -> View {
+    ) {
+        let enabled = self.enabled(key);
+        let value = self.settings.bool(key);
         self.row(
-            style,
-            title,
-            description,
-            key,
-            self.toggle_control(c, key, title),
-        )
-    }
-    fn toggle_control(&self, c: &ViewContext<Self>, key: &'static str, title: &str) -> View {
-        switch()
-            .is_on(self.settings.bool(key))
-            .is_enabled(self.enabled(key))
-            .on_toggled(c.callback(move |v: bool| Message::Set(key, v.to_string())))
-            .automation_name(title)
-            .into()
-    }
-    fn toggle_group(
-        &self,
-        c: &ViewContext<Self>,
-        key: &'static str,
-        icon: &str,
-        title: &str,
-        description: &str,
-        children: Vec<View>,
-    ) -> View {
-        let header = self.row_content(
-            Some(icon),
-            title,
-            description,
-            key,
-            self.enabled(key),
-            self.toggle_control(c, key, title),
-        );
-        self.managed(
-            &[key],
-            true,
-            card(
-                StackPanel::new().spacing(8.).children((
-                    header,
-                    Border::new()
-                        .border_brush(ThemeBrush::CardStroke)
-                        .border_thickness(Thickness::new(0., 1., 0., 0.))
-                        .padding(Thickness::new(60., 2., 0., 0.))
-                        .content(section(children)),
-                )),
-            ),
-        )
-    }
-    fn choice(
-        &self,
-        c: &ViewContext<Self>,
-        key: &'static str,
-        style: SettingRow<'_>,
-        title: &str,
-        description: &str,
-        choices: &[(&str, &str)],
-    ) -> View {
-        let choices: Vec<(String, String)> = choices
-            .iter()
-            .map(|(id, label)| ((*id).into(), (*label).into()))
-            .collect();
-        let selected = choices.iter().position(|(value, _)| {
-            *value
-                == if key == "general.language" {
-                    crate::i18n::resolve(self.settings.get(key)).unwrap_or(self.settings.get(key))
-                } else {
-                    self.settings.get(key)
-                }
-        });
-        let enabled = self.enabled(key) && selected.is_some();
-        self.managed(
-            &[key],
-            selected.is_some(),
-            self.setting_row(
+            ui,
+            RowMeta {
                 style,
                 title,
                 description,
-                "",
+                key,
                 enabled,
-                ComboBox::new()
-                    .min_width(210.)
-                    .max_width(320.)
-                    .items_source(choices.iter().map(|(_, label)| crate::i18n::text(label)))
-                    .selected_index(selected)
-                    .placeholder_text(crate::i18n::text("custom"))
-                    .is_enabled(enabled)
-                    .automation_name(title)
-                    .on_selection_changed(c.callback(move |index: Option<usize>| {
-                        index
-                            .and_then(|i| choices.get(i))
-                            .map(|(value, _)| Message::Set(key, value.clone()))
-                            .unwrap_or(Message::Page(None))
-                    }))
-                    .into(),
-            ),
-        )
+            },
+            |app, ui| {
+                if toggle_switch(ui, value, enabled).clicked() && enabled {
+                    app.pending_actions
+                        .push(Action::Set(key, (!value).to_string()));
+                }
+            },
+        );
+    }
+    fn toggle_group(
+        &mut self,
+        ui: &mut egui::Ui,
+        key: &'static str,
+        title: &str,
+        description: &str,
+        add_children: impl FnOnce(&mut Self, &mut egui::Ui),
+    ) {
+        let enabled = self.enabled(key);
+        let value = self.settings.bool(key);
+        self.managed(ui, &[key], true, |app, ui| {
+            let dark = app.dark();
+            let divider_color = ui.visuals().widgets.noninteractive.bg_stroke.color;
+            card_frame(dark).show(ui, |ui| {
+                let meta = RowMeta {
+                    style: Child,
+                    title,
+                    description,
+                    key,
+                    enabled,
+                };
+                app.row_content(ui, &meta, |app, ui| {
+                    if toggle_switch(ui, value, enabled).clicked() && enabled {
+                        app.pending_actions
+                            .push(Action::Set(key, (!value).to_string()));
+                    }
+                });
+                ui.add_space(6.0);
+                let sep_size = egui::vec2(ui.available_width(), 1.0);
+                let (sep, _) = ui.allocate_exact_size(sep_size, egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(sep, egui::CornerRadius::ZERO, divider_color);
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(28.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width());
+                        add_children(app, ui);
+                    });
+                });
+            });
+        });
+    }
+    fn choice(
+        &mut self,
+        ui: &mut egui::Ui,
+        key: &'static str,
+        style: SettingRow,
+        title: &str,
+        description: &str,
+        choices: &[(&str, &str)],
+    ) {
+        let current = if key == "general.language" {
+            crate::i18n::resolve(self.settings.get(key)).unwrap_or(self.settings.get(key))
+        } else {
+            self.settings.get(key)
+        };
+        let selected = choices.iter().position(|(value, _)| *value == current);
+        let enabled = self.enabled(key) && selected.is_some();
+        let selected_label = selected
+            .map(|i| crate::i18n::text(choices[i].1))
+            .unwrap_or_else(|| crate::i18n::text("custom"));
+        self.managed(ui, &[key], selected.is_some(), |app, ui| {
+            let meta = RowMeta {
+                style,
+                title,
+                description,
+                key: "",
+                enabled,
+            };
+            app.setting_row(ui, meta, |app, ui| {
+                ui.add_enabled_ui(enabled, |ui| {
+                    egui::ComboBox::from_id_salt(key)
+                        .width(200.0)
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            for (i, (val, label)) in choices.iter().enumerate() {
+                                let text = crate::i18n::text(label);
+                                if ui.selectable_label(selected == Some(i), text).clicked() {
+                                    app.pending_actions
+                                        .push(Action::Set(key, (*val).to_string()));
+                                }
+                            }
+                        });
+                });
+            });
+        });
     }
     fn number(
-        &self,
-        c: &ViewContext<Self>,
+        &mut self,
+        ui: &mut egui::Ui,
         key: &'static str,
         title: &str,
         description: &str,
         min: f64,
         max: f64,
-    ) -> View {
+    ) {
+        let enabled = self.enabled(key);
+        let mut value = self.settings.number(key);
         self.row(
-            Child,
-            title,
-            description,
-            key,
-            NumberBox::new()
-                .width(150.)
-                .minimum(min.min(self.settings.number(key)))
-                .maximum(max.max(self.settings.number(key)))
-                .value(self.settings.number(key))
-                .is_enabled(self.enabled(key))
-                .automation_name(title)
-                .on_value_changed(c.callback(move |v: Option<f64>| {
-                    Message::Set(key, v.unwrap_or(min).to_string())
-                }))
-                .into(),
-        )
+            ui,
+            RowMeta {
+                style: Child,
+                title,
+                description,
+                key,
+                enabled,
+            },
+            |app, ui| {
+                ui.add_enabled_ui(enabled, |ui| {
+                    let resp = ui.add(
+                        egui::DragValue::new(&mut value)
+                            .range(min.min(value)..=max.max(value))
+                            .speed(10.0),
+                    );
+                    if resp.changed() {
+                        app.pending_actions
+                            .push(Action::Set(key, format!("{value:.0}")));
+                    }
+                });
+            },
+        );
     }
     fn text_setting(
-        &self,
-        c: &ViewContext<Self>,
+        &mut self,
+        ui: &mut egui::Ui,
         key: &'static str,
         title: &str,
         description: &str,
-    ) -> View {
-        let value = self
+    ) {
+        let enabled = self.enabled(key);
+        let mut text = self
             .edits
             .get(key)
-            .map(String::as_str)
-            .unwrap_or_else(|| self.settings.get(key));
+            .cloned()
+            .unwrap_or_else(|| self.settings.get(key).to_string());
+        let mut lost_focus = false;
+        let mut changed = false;
         self.row(
-            Card("\u{E8D2}"),
-            title,
-            description,
-            key,
-            TextBox::new()
-                .width(210.)
-                .text(value)
-                .is_enabled(self.enabled(key))
-                .automation_name(title)
-                .on_text_changed(c.callback(move |value| Message::Edit(key.into(), value)))
-                .into(),
-        )
+            ui,
+            RowMeta {
+                style: Card,
+                title,
+                description,
+                key,
+                enabled,
+            },
+            |_app, ui| {
+                ui.add_enabled_ui(enabled, |ui| {
+                    let resp = ui.add(egui::TextEdit::singleline(&mut text).desired_width(200.0));
+                    changed = resp.changed();
+                    lost_focus = resp.lost_focus();
+                });
+            },
+        );
+        if changed {
+            if text == self.settings.get(key) && !self.edits.contains_key(key) {
+                return;
+            }
+            self.edits.insert(key.to_string(), text);
+            self.flush_at = Some(Instant::now() + Duration::from_millis(600));
+        } else if lost_focus && self.edits.contains_key(key) {
+            self.flush();
+        }
     }
-    fn presets(&self, c: &ViewContext<Self>, keys: &'static [&'static str], title: &str) -> View {
+    fn presets(&mut self, ui: &mut egui::Ui, keys: &'static [&'static str], title: &str) {
         let selected = crate::settings::preset_index(&self.settings, keys);
         let enabled = selected.is_some() && keys.iter().all(|key| self.enabled(key));
-        self.managed(
-            keys,
-            selected.is_some(),
-            self.setting_row(
-                Child,
+        let labels = [
+            crate::i18n::text("small"),
+            crate::i18n::text("medium"),
+            crate::i18n::text("large"),
+        ];
+        let selected_label = selected
+            .map(|i| labels[i])
+            .unwrap_or_else(|| crate::i18n::text("custom"));
+        self.managed(ui, keys, selected.is_some(), |app, ui| {
+            let meta = RowMeta {
+                style: Child,
                 title,
-                "",
-                "",
+                description: "",
+                key: "",
                 enabled,
-                ComboBox::new()
-                    .min_width(210.)
-                    .max_width(320.)
-                    .items_source([
-                        crate::i18n::text("small"),
-                        crate::i18n::text("medium"),
-                        crate::i18n::text("large"),
-                    ])
-                    .selected_index(selected)
-                    .placeholder_text(crate::i18n::text("custom"))
-                    .is_enabled(enabled)
-                    .automation_name(title)
-                    .on_selection_changed(c.callback(move |index: Option<usize>| {
-                        index
-                            .and_then(|i| crate::settings::SIZES.get(i))
-                            .map(|value| {
-                                Message::SetMany(
-                                    keys.iter().map(|key| (*key, (*value).into())).collect(),
-                                )
-                            })
-                            .unwrap_or(Message::Page(None))
-                    }))
-                    .into(),
-            ),
-        )
+            };
+            app.setting_row(ui, meta, |app, ui| {
+                ui.add_enabled_ui(enabled, |ui| {
+                    egui::ComboBox::from_id_salt(keys[0])
+                        .width(200.0)
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            for (i, label) in labels.iter().enumerate() {
+                                if ui.selectable_label(selected == Some(i), *label).clicked() {
+                                    let val = crate::settings::SIZES[i];
+                                    let many = keys
+                                        .iter()
+                                        .map(|key| (*key, val.to_string()))
+                                        .collect();
+                                    app.pending_actions.push(Action::SetMany(many));
+                                }
+                            }
+                        });
+                });
+            });
+        });
     }
     fn overlay_size(
-        &self,
-        c: &ViewContext<Self>,
+        &mut self,
+        ui: &mut egui::Ui,
         dimensions: &'static [&'static str],
         custom_key: &'static str,
-    ) -> View {
+    ) {
         let keys = [dimensions[0], dimensions[1], custom_key];
         let enabled = keys.iter().all(|key| self.enabled(key));
         let selected = if self.settings.bool(custom_key) {
@@ -839,697 +863,1159 @@ impl SettingsUi {
         } else {
             crate::settings::preset_index(&self.settings, dimensions).unwrap_or(3)
         };
-        let numeric = dimensions
+        let labels = [
+            crate::i18n::text("small"),
+            crate::i18n::text("medium"),
+            crate::i18n::text("large"),
+            crate::i18n::text("custom"),
+        ];
+        let numeric: Vec<(&'static str, String)> = dimensions
             .iter()
             .map(|key| (*key, format!("{:.0}", self.settings.number(key))))
-            .collect::<Vec<_>>();
-        let picker = ComboBox::new()
-            .width(if selected == 3 { 140. } else { 210. })
-            .items_source([
-                crate::i18n::text("small"),
-                crate::i18n::text("medium"),
-                crate::i18n::text("large"),
-                crate::i18n::text("custom"),
-            ])
-            .selected_index(Some(selected))
-            .is_enabled(enabled)
-            .automation_name(crate::i18n::text("size"))
-            .on_selection_changed(c.callback(move |index: Option<usize>| {
-                let Some(index) = index.filter(|i| *i != selected && *i <= 3) else {
-                    return Message::Page(None);
-                };
-                let mut values = if index == 3 {
-                    numeric.clone()
-                } else {
-                    dimensions
-                        .iter()
-                        .map(|key| (*key, crate::settings::SIZES[index].into()))
-                        .collect()
-                };
-                values.push((custom_key, (index == 3).to_string()));
-                Message::SetMany(values)
-            }));
-        let mut controls = vec![picker.into()];
-        if selected == 3 {
-            controls.push(
-                Button::new()
-                    .min_width(62.)
-                    .is_enabled(enabled)
-                    .automation_name(crate::i18n::text("reset-size"))
-                    .on_click(c.callback(move |()| {
-                        Message::Reset(keys.iter().map(|key| (*key).into()).collect())
-                    }))
-                    .content(crate::i18n::text("reset")),
-            );
-        }
-        let mut rows = vec![self.managed(
-            &keys,
-            true,
-            self.setting_row(
-                Child,
-                crate::i18n::text("size"),
-                "",
-                "",
+            .collect();
+        self.managed(ui, &keys, true, |app, ui| {
+            let meta = RowMeta {
+                style: Child,
+                title: crate::i18n::text("size"),
+                description: "",
+                key: "",
                 enabled,
-                StackPanel::new()
-                    .orientation(Orientation::Horizontal)
-                    .spacing(8.)
-                    .keyed_children(controls.into_iter().enumerate().map(|(i, v)| (i as u64, v))),
-            ),
-        )];
+            };
+            app.setting_row(ui, meta, |app, ui| {
+                ui.add_enabled_ui(enabled, |ui| {
+                    ui.horizontal(|ui| {
+                        if selected == 3 && ui.button(crate::i18n::text("reset")).clicked() {
+                            let reset_keys = keys.iter().map(|k| (*k).to_string()).collect();
+                            app.pending_actions.push(Action::Reset(reset_keys));
+                        }
+                        let combo_w = if selected == 3 { 130.0 } else { 200.0 };
+                        egui::ComboBox::from_id_salt(custom_key)
+                            .width(combo_w)
+                            .selected_text(labels[selected])
+                            .show_ui(ui, |ui| {
+                                for (i, label) in labels.iter().enumerate() {
+                                    if ui.selectable_label(selected == i, *label).clicked()
+                                        && i != selected
+                                    {
+                                        let mut values = if i == 3 {
+                                            numeric.clone()
+                                        } else {
+                                            dimensions
+                                                .iter()
+                                                .map(|k| (*k, crate::settings::SIZES[i].into()))
+                                                .collect()
+                                        };
+                                        values.push((custom_key, (i == 3).to_string()));
+                                        app.pending_actions.push(Action::SetMany(values));
+                                    }
+                                }
+                            });
+                    });
+                });
+            });
+        });
         if selected == 3 {
             for (key, title, maximum) in [
-                (dimensions[0], crate::i18n::text("width"), 1920_f64),
-                (dimensions[1], crate::i18n::text("height"), 1080_f64),
+                (dimensions[0], crate::i18n::text("width"), 1920.0_f64),
+                (dimensions[1], crate::i18n::text("height"), 1080.0_f64),
             ] {
-                let value = self.settings.number(key);
-                let enabled = self.enabled(key) && self.enabled(custom_key);
-                rows.push(
-                    self.managed(
-                        &[key],
-                        true,
-                        self.setting_row(
-                            Child,
-                            title,
-                            "",
-                            key,
-                            enabled,
-                            StackPanel::new().width(210.).spacing(4.).children((
-                                TextBlock::new()
-                                    .text(crate::i18n::format(
-                                        "pixels",
-                                        &[("value", format!("{value:.0}").into())],
-                                    ))
-                                    .opacity(if enabled { 1. } else { 0.4 })
-                                    .horizontal_alignment(HorizontalAlignment::Right),
-                                Slider::new()
-                                    .minimum(1.)
-                                    .maximum(maximum.max(value))
-                                    .step_frequency(1.)
-                                    .value(value)
-                                    .is_enabled(enabled)
-                                    .automation_name(title)
-                                    .on_value_changed(c.callback(move |value| {
-                                        Message::SetMany(vec![
-                                            (key, format!("{value:.0}")),
-                                            (custom_key, "true".into()),
-                                        ])
-                                    })),
-                            )),
-                        ),
-                    ),
+                let mut value = self.settings.number(key);
+                let row_enabled = self.enabled(key) && self.enabled(custom_key);
+                self.row(
+                    ui,
+                    RowMeta {
+                        style: Child,
+                        title,
+                        description: "",
+                        key,
+                        enabled: row_enabled,
+                    },
+                    |app, ui| {
+                        ui.add_enabled_ui(row_enabled, |ui| {
+                            ui.vertical(|ui| {
+                                let text = crate::i18n::format(
+                                    "pixels",
+                                    &[("value", format!("{value:.0}").into())],
+                                );
+                                ui.label(egui::RichText::new(text).size(12.0).weak());
+                                let slider = egui::Slider::new(&mut value, 1.0..=maximum.max(value))
+                                    .step_by(1.0)
+                                    .show_value(false);
+                                if ui.add_sized([200.0, 18.0], slider).changed() {
+                                    app.pending_actions.push(Action::SetMany(vec![
+                                        (key, format!("{value:.0}")),
+                                        (custom_key, "true".into()),
+                                    ]));
+                                }
+                            });
+                        });
+                    },
                 );
             }
         }
-        StackPanel::new()
-            .spacing(4.)
-            .keyed_children(rows.into_iter().enumerate().map(|(i, v)| (i as u64, v)))
     }
-    fn distance(&self, c: &ViewContext<Self>, key: &'static str, position: &str) -> View {
-        let value = self.settings.number(key);
+    fn distance(&mut self, ui: &mut egui::Ui, key: &'static str, position: &str) {
+        let mut value = self.settings.number(key);
         let supported = (0. ..=200.).contains(&value);
         let relevant = self.settings.get(position) != "middlecenter";
         let enabled = self.enabled(key) && supported && relevant;
-        self.managed(
-            &[key],
-            supported,
-            self.setting_row(
-                Child,
-                crate::i18n::text("distance-from-screen-edge"),
-                if relevant {
-                    ""
-                } else {
-                    crate::i18n::text("not-used-with-the-center-position")
-                },
-                "",
+        let desc = if relevant {
+            ""
+        } else {
+            crate::i18n::text("not-used-with-the-center-position")
+        };
+        self.managed(ui, &[key], supported, |app, ui| {
+            let meta = RowMeta {
+                style: Child,
+                title: crate::i18n::text("distance-from-screen-edge"),
+                description: desc,
+                key: "",
                 enabled,
-                StackPanel::new().width(210.).spacing(4.).children((
-                    TextBlock::new()
-                        .text(crate::i18n::format(
+            };
+            app.setting_row(ui, meta, |app, ui| {
+                ui.add_enabled_ui(enabled, |ui| {
+                    ui.vertical(|ui| {
+                        let text = crate::i18n::format(
                             "pixels",
                             &[("value", format!("{value:.0}").into())],
-                        ))
-                        .opacity(if enabled { 1. } else { 0.4 })
-                        .horizontal_alignment(HorizontalAlignment::Right),
-                    Slider::new()
-                        .minimum(0.)
-                        .maximum(200.)
-                        .step_frequency(1.)
-                        .value(value.clamp(0., 200.))
-                        .is_enabled(enabled)
-                        .automation_name(crate::i18n::text("distance-from-screen-edge"))
-                        .on_value_changed(
-                            c.callback(move |value| Message::Set(key, format!("{value:.0}"))),
-                        ),
-                )),
-            ),
-        )
+                        );
+                        ui.label(egui::RichText::new(text).size(12.0).weak());
+                        let mut clamped = value.clamp(0.0, 200.0);
+                        let slider = egui::Slider::new(&mut clamped, 0.0..=200.0)
+                            .step_by(1.0)
+                            .show_value(false);
+                        if ui.add_sized([200.0, 18.0], slider).changed() {
+                            value = clamped;
+                            app.pending_actions
+                                .push(Action::Set(key, format!("{value:.0}")));
+                        }
+                    });
+                });
+            });
+        });
     }
-    fn symbols(&self, c: &ViewContext<Self>) -> View {
+    fn symbols(&mut self, ui: &mut egui::Ui) {
         const KEYS: [&str; 2] = [
             "feature.showPrevNextIcons.prevChar",
             "feature.showPrevNextIcons.nextChar",
         ];
-        const PAIRS: [(&str, &str, &str); 5] = [
-            ("\u{2039}", "\u{203a}", "chevrons"),
-            ("\u{2190}", "\u{2192}", "arrows"),
-            ("\u{25c0}", "\u{25b6}", "triangles"),
-            ("\u{00ab}", "\u{00bb}", "double-chevrons"),
-            ("<", ">", "angles"),
-        ];
-        let selected = PAIRS.iter().position(|(prev, next, _)| {
+        let selected = SYMBOL_PAIRS.iter().position(|(prev, next, _)| {
             self.settings.get(KEYS[0]) == *prev && self.settings.get(KEYS[1]) == *next
         });
         let enabled = selected.is_some() && KEYS.iter().all(|key| self.enabled(key));
-        self.managed(
-            &KEYS,
-            selected.is_some(),
-            self.setting_row(
-                Child,
-                crate::i18n::text("previous-next-symbol"),
-                crate::i18n::text("choose-a-matching-pair-of-navigation-symbols"),
-                "",
+        let selected_label = selected
+            .map(|i| crate::i18n::text(SYMBOL_PAIRS[i].2))
+            .unwrap_or_else(|| crate::i18n::text("custom"));
+        self.managed(ui, &KEYS, selected.is_some(), |app, ui| {
+            let meta = RowMeta {
+                style: Child,
+                title: crate::i18n::text("previous-next-symbol"),
+                description: crate::i18n::text("choose-a-matching-pair-of-navigation-symbols"),
+                key: "",
                 enabled,
-                ComboBox::new()
-                    .min_width(210.)
-                    .max_width(320.)
-                    .items_source(PAIRS.iter().map(|p| crate::i18n::text(p.2)))
-                    .selected_index(selected)
-                    .placeholder_text(crate::i18n::text("custom"))
-                    .is_enabled(enabled)
-                    .automation_name(crate::i18n::text("previous-next-symbol"))
-                    .on_selection_changed(c.callback(|index: Option<usize>| {
-                        index
-                            .and_then(|i| PAIRS.get(i))
-                            .map(|(prev, next, _)| {
-                                Message::SetMany(vec![
-                                    (KEYS[0], (*prev).into()),
-                                    (KEYS[1], (*next).into()),
-                                ])
-                            })
-                            .unwrap_or(Message::Page(None))
-                    }))
-                    .into(),
-            ),
-        )
+            };
+            app.setting_row(ui, meta, |app, ui| {
+                ui.add_enabled_ui(enabled, |ui| {
+                    egui::ComboBox::from_id_salt("prev_next_symbols")
+                        .width(200.0)
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            for (i, (prev, next, label)) in SYMBOL_PAIRS.iter().enumerate() {
+                                let text = crate::i18n::text(label);
+                                if ui.selectable_label(selected == Some(i), text).clicked() {
+                                    app.pending_actions.push(Action::SetMany(vec![
+                                        (KEYS[0], (*prev).into()),
+                                        (KEYS[1], (*next).into()),
+                                    ]));
+                                }
+                            }
+                        });
+                });
+            });
+        });
     }
-    fn general(&self, c: &ViewContext<Self>) -> View {
+    fn shortcut(
+        &mut self,
+        ui: &mut egui::Ui,
+        enabled_key: &'static str,
+        key: &'static str,
+        title: &str,
+        description: &str,
+    ) {
+        let recording = self.capture_key == Some(key);
+        let key_enabled = self.enabled(key);
+        let switch_enabled = self.enabled(enabled_key);
+        let is_on = self.settings.bool(enabled_key);
+        self.row(
+            ui,
+            RowMeta {
+                style: Card,
+                title,
+                description,
+                key,
+                enabled: key_enabled,
+            },
+            |app, ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    if toggle_switch(ui, is_on, switch_enabled).clicked() && switch_enabled {
+                        app.pending_actions
+                            .push(Action::Set(enabled_key, (!is_on).to_string()));
+                    }
+                    let label = if recording {
+                        crate::i18n::text("press-shortcut")
+                    } else {
+                        app.settings.get(key)
+                    };
+                    let mut button = egui::Button::new(egui::RichText::new(label).color(
+                        if recording {
+                            egui::Color32::WHITE
+                        } else {
+                            ui.visuals().text_color()
+                        },
+                    ))
+                    .min_size(egui::vec2(150.0, 28.0));
+                    if recording {
+                        button = button.fill(ui.visuals().selection.bg_fill);
+                    }
+                    if ui.add_enabled(key_enabled, button).clicked() {
+                        app.pending_actions.push(Action::Capture(key));
+                    }
+                });
+            },
+        );
+    }
+    fn page_general(&mut self, ui: &mut egui::Ui) {
+        let dark = self.dark();
+        card_frame(dark).show(ui, |ui| {
+            self.tray_preview.show_desktop_preview(ui, &self.settings);
+        });
+        group_title(ui, crate::i18n::text("personalization"));
+        self.choice(
+            ui,
+            "general.theme",
+            Card,
+            crate::i18n::text("app-theme"),
+            crate::i18n::text("choose-a-look-or-follow-windows"),
+            &THEME,
+        );
         let languages = crate::i18n::choices();
-        let languages: Vec<_> = languages
+        let lang_refs: Vec<(&str, &str)> = languages
             .iter()
             .map(|(id, name)| (id.as_str(), name.as_str()))
             .collect();
-        let startup = if registry::packaged() {
+        self.choice(
+            ui,
+            "general.language",
+            Card,
+            crate::i18n::text("language"),
+            crate::i18n::text("language-description"),
+            &lang_refs,
+        );
+        group_title(ui, crate::i18n::text("startup-and-behavior"));
+        if registry::packaged() {
             self.row(
-                Card("\u{E7E8}"),
-                crate::i18n::text("start-with-windows"),
-                crate::i18n::text("manage-this-app-in-windows-startup-apps"),
-                "",
-                Button::new()
-                    .on_click(c.callback(|()| Message::Startup))
-                    .content(crate::i18n::text("open-windows-settings")),
-            )
+                ui,
+                RowMeta {
+                    style: Card,
+                    title: crate::i18n::text("start-with-windows"),
+                    description: crate::i18n::text("manage-this-app-in-windows-startup-apps"),
+                    key: "",
+                    enabled: true,
+                },
+                |app, ui| {
+                    if ui
+                        .button(crate::i18n::text("open-windows-settings"))
+                        .clicked()
+                    {
+                        app.pending_actions.push(Action::Startup);
+                    }
+                },
+            );
         } else {
             self.toggle(
-                c,
+                ui,
                 "general.startupWithWindows",
-                Card("\u{E7E8}"),
+                Card,
                 crate::i18n::text("start-with-windows"),
                 crate::i18n::text("have-your-desktop-tools-ready-when-you-sign-in"),
-            )
-        };
-        section(vec![
-            card(self.tray_preview.desktop_view(&self.settings)),
-            group_title(crate::i18n::text("personalization")),
-            self.choice(
-                c,
-                "general.theme",
-                Card("\u{E790}"),
-                crate::i18n::text("app-theme"),
-                crate::i18n::text("choose-a-look-or-follow-windows"),
-                &THEME,
-            ),
-            self.choice(
-                c,
-                "general.language",
-                Card("\u{E774}"),
-                crate::i18n::text("language"),
-                crate::i18n::text("language-description"),
-                &languages,
-            ),
-            group_title(crate::i18n::text("startup-and-behavior")),
-            startup,
-            self.toggle(
-                c,
-                "feature.showSplashScreen",
-                Card("\u{E734}"),
-                crate::i18n::text("welcome-message"),
-                crate::i18n::text("show-a-brief-overlay-when-the-helper-starts"),
-            ),
-            self.toggle(
-                c,
-                "feature.restorePreviousWindowFocus",
-                Card("\u{E8A7}"),
-                crate::i18n::text("restore-window-focus"),
-                crate::i18n::text("return-to-the-last-active-window-when-you-switch-desktops"),
-            ),
-        ])
+            );
+        }
+        self.toggle(
+            ui,
+            "feature.showSplashScreen",
+            Card,
+            crate::i18n::text("welcome-message"),
+            crate::i18n::text("show-a-brief-overlay-when-the-helper-starts"),
+        );
+        self.toggle(
+            ui,
+            "feature.restorePreviousWindowFocus",
+            Card,
+            crate::i18n::text("restore-window-focus"),
+            crate::i18n::text("return-to-the-last-active-window-when-you-switch-desktops"),
+        );
     }
-    fn tray(&self, c: &ViewContext<Self>) -> View {
-        section(vec![
-            self.hero(),
-            card(
-                StackPanel::new()
-                    .spacing(12.)
-                    .children((
-                        TextBlock::new()
-                            .text(crate::i18n::text("arrange-your-tray-icons"))
-                            .font_size(20.)
-                            .font_weight(FontWeight::SEMI_BOLD),
-                        TextBlock::new()
-                            .text(crate::i18n::text("windows-decides-where-new-tray-icons-appear-so-these-icons-may-start-out"))
-                            .text_wrapping(TextWrapping::Wrap),
-                        self.tray_preview.animation(&self.settings),
-                    )),
-            ),
-            group_title(crate::i18n::text("indicators")),
-            self.toggle(
-                c,
-                "feature.showDesktopNumberInIconTray",
-                Card("\u{E8EF}"),
-                crate::i18n::text("desktop-number"),
-                crate::i18n::text("see-the-current-desktop-at-a-glance"),
-            ),
-            self.toggle_group(
-                c,
-                "feature.showDesktopNameInIconTray",
-                "\u{E8D2}",
-                crate::i18n::text("desktop-initial"),
-                crate::i18n::text("use-the-first-character-of-the-desktop-name"),
-                vec![self.toggle(
-                    c,
+    fn page_tray(&mut self, ui: &mut egui::Ui) {
+        let dark = self.dark();
+        card_frame(dark).show(ui, |ui| {
+            self.tray_preview.show_tray_hero(ui);
+        });
+        card_frame(dark).show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.label(
+                    egui::RichText::new(crate::i18n::text("arrange-your-tray-icons"))
+                        .size(18.0)
+                        .strong(),
+                );
+                ui.add(
+                    egui::Label::new(crate::i18n::text(
+                        "windows-decides-where-new-tray-icons-appear-so-these-icons-may-start-out",
+                    ))
+                    .wrap(),
+                );
+                let (anim_dark, anim_icons) = self.tray_preview.animation_input(&self.settings);
+                self.tray_animation.show(ui, anim_dark, &anim_icons);
+            });
+        });
+        group_title(ui, crate::i18n::text("indicators"));
+        self.toggle(
+            ui,
+            "feature.showDesktopNumberInIconTray",
+            Card,
+            crate::i18n::text("desktop-number"),
+            crate::i18n::text("see-the-current-desktop-at-a-glance"),
+        );
+        self.toggle_group(
+            ui,
+            "feature.showDesktopNameInIconTray",
+            crate::i18n::text("desktop-initial"),
+            crate::i18n::text("use-the-first-character-of-the-desktop-name"),
+            |app, ui| {
+                app.toggle(
+                    ui,
                     "feature.showDesktopNameInIconTray.uppercase",
                     Child,
                     crate::i18n::text("uppercase-desktop-initial"),
                     "",
-                )],
-            ),
-            self.toggle(
-                c,
-                "feature.showDesktopNumberInIconTray.clickToOpenTaskView",
-                Card("\u{E7F4}"),
-                crate::i18n::text("click-to-open-task-view"),
-                crate::i18n::text("click-the-desktop-indicator-to-see-all-your-desktops"),
-            ),
-            group_title(crate::i18n::text("navigation")),
-            self.toggle_group(
-                c,
-                "feature.showPrevNextIcons",
-                "\u{E8AB}",
-                crate::i18n::text("previous-and-next-buttons"),
-                crate::i18n::text("switch-desktops-directly-from-the-tray"),
-                vec![
-                    self.toggle(
-                        c,
-                        "feature.showPrevNextIcons.automaticallyHidePrevNextOnBounds",
-                        Child,
-                        crate::i18n::text("hide-unavailable-arrows"),
-                        crate::i18n::text("hide-previous-on-the-first-desktop-and-next-on-the-last"),
-                    ),
-                    self.symbols(c),
-                ],
-            ),
-        ])
+                );
+            },
+        );
+        self.toggle(
+            ui,
+            "feature.showDesktopNumberInIconTray.clickToOpenTaskView",
+            Card,
+            crate::i18n::text("click-to-open-task-view"),
+            crate::i18n::text("click-the-desktop-indicator-to-see-all-your-desktops"),
+        );
+        group_title(ui, crate::i18n::text("navigation"));
+        self.toggle_group(
+            ui,
+            "feature.showPrevNextIcons",
+            crate::i18n::text("previous-and-next-buttons"),
+            crate::i18n::text("switch-desktops-directly-from-the-tray"),
+            |app, ui| {
+                app.toggle(
+                    ui,
+                    "feature.showPrevNextIcons.automaticallyHidePrevNextOnBounds",
+                    Child,
+                    crate::i18n::text("hide-unavailable-arrows"),
+                    crate::i18n::text("hide-previous-on-the-first-desktop-and-next-on-the-last"),
+                );
+                app.symbols(ui);
+            },
+        );
     }
-    fn overlays(&self, c: &ViewContext<Self>) -> View {
-        let mut rows = vec![card(self.tray_preview.desktop_view(&self.settings))];
-        for status in [false, true] {
-            let (
-                title,
-                feature,
-                position,
-                all_monitors,
-                animate,
-                translucent,
-                border,
-                corners,
-                dimensions,
-                text,
-                offset,
-            ): (
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                &'static [&'static str],
-                &'static [&'static str],
-                _,
-            ) = if status {
-                (
-                    crate::i18n::text("always-visible-desktop-name"),
-                    "feature.showDesktopStatusOverlay",
-                    "feature.showDesktopStatusOverlay.position",
-                    "feature.showDesktopStatusOverlay.showOnAllMonitors",
-                    "feature.showDesktopStatusOverlay.animate",
-                    "feature.showDesktopStatusOverlay.translucent",
-                    "theme.status.border",
-                    "theme.status.roundedCorners",
-                    &["theme.status.width", "theme.status.height"],
-                    &["theme.status.fontSize"],
-                    "theme.status.offset",
-                )
+    fn page_overlays(&mut self, ui: &mut egui::Ui) {
+        let dark = self.dark();
+        card_frame(dark).show(ui, |ui| {
+            self.tray_preview.show_desktop_preview(ui, &self.settings);
+        });
+        let specs = [
+            OverlaySpec {
+                status: false,
+                title: crate::i18n::text("when-switching-desktops"),
+                feature: "feature.showDesktopSwitchOverlay",
+                position: "feature.showDesktopSwitchOverlay.position",
+                all_monitors: "feature.showDesktopSwitchOverlay.showOnAllMonitors",
+                animate: "feature.showDesktopSwitchOverlay.animate",
+                translucent: "feature.showDesktopSwitchOverlay.translucent",
+                border: "theme.overlay.border",
+                corners: "theme.overlay.roundedCorners",
+                dimensions: &["theme.overlay.width", "theme.overlay.height"],
+                custom_key: "theme.overlay.customSize",
+                text_size: &["theme.overlay.fontSize"],
+                offset: "theme.overlay.offset",
+            },
+            OverlaySpec {
+                status: true,
+                title: crate::i18n::text("always-visible-desktop-name"),
+                feature: "feature.showDesktopStatusOverlay",
+                position: "feature.showDesktopStatusOverlay.position",
+                all_monitors: "feature.showDesktopStatusOverlay.showOnAllMonitors",
+                animate: "feature.showDesktopStatusOverlay.animate",
+                translucent: "feature.showDesktopStatusOverlay.translucent",
+                border: "theme.status.border",
+                corners: "theme.status.roundedCorners",
+                dimensions: &["theme.status.width", "theme.status.height"],
+                custom_key: "theme.status.customSize",
+                text_size: &["theme.status.fontSize"],
+                offset: "theme.status.offset",
+            },
+        ];
+        for spec in specs {
+            group_title(ui, spec.title);
+            let group_title_text = if spec.status {
+                crate::i18n::text("show-desktop-name")
             } else {
-                (
-                    crate::i18n::text("when-switching-desktops"),
-                    "feature.showDesktopSwitchOverlay",
-                    "feature.showDesktopSwitchOverlay.position",
-                    "feature.showDesktopSwitchOverlay.showOnAllMonitors",
-                    "feature.showDesktopSwitchOverlay.animate",
-                    "feature.showDesktopSwitchOverlay.translucent",
-                    "theme.overlay.border",
-                    "theme.overlay.roundedCorners",
-                    &["theme.overlay.width", "theme.overlay.height"],
-                    &["theme.overlay.fontSize"],
-                    "theme.overlay.offset",
-                )
+                crate::i18n::text("show-desktop-notification")
             };
-            let mut children = vec![
-                self.overlay_size(
-                    c,
-                    dimensions,
-                    if status {
-                        "theme.status.customSize"
-                    } else {
-                        "theme.overlay.customSize"
-                    },
-                ),
-                self.presets(c, text, crate::i18n::text("text-size")),
-                self.choice(c, position, Child, crate::i18n::text("position"), "", &POS),
-                self.distance(c, offset, position),
-                self.toggle(
-                    c,
-                    border,
+            let group_desc = if spec.status {
+                crate::i18n::text("keep-the-current-desktop-name-visible")
+            } else {
+                crate::i18n::text("briefly-show-the-desktop-name-after-switching")
+            };
+            let preview_enabled = self.settings.bool(spec.feature);
+            self.toggle_group(ui, spec.feature, group_title_text, group_desc, |app, ui| {
+                app.overlay_size(ui, spec.dimensions, spec.custom_key);
+                app.presets(ui, spec.text_size, crate::i18n::text("text-size"));
+                app.choice(
+                    ui,
+                    spec.position,
+                    Child,
+                    crate::i18n::text("position"),
+                    "",
+                    &POS,
+                );
+                app.distance(ui, spec.offset, spec.position);
+                app.toggle(
+                    ui,
+                    spec.border,
                     Child,
                     crate::i18n::text("border"),
                     crate::i18n::text("outline-the-desktop-label"),
-                ),
-                self.toggle(
-                    c,
-                    corners,
+                );
+                app.toggle(
+                    ui,
+                    spec.corners,
                     Child,
                     crate::i18n::text("rounded-corners"),
                     crate::i18n::text("soften-the-edges-of-the-label"),
-                ),
-                self.toggle(
-                    c,
-                    translucent,
+                );
+                app.toggle(
+                    ui,
+                    spec.translucent,
                     Child,
                     crate::i18n::text("translucent"),
                     crate::i18n::text("let-the-desktop-show-through"),
-                ),
-                self.toggle(
-                    c,
-                    animate,
+                );
+                app.toggle(
+                    ui,
+                    spec.animate,
                     Child,
                     crate::i18n::text("animation"),
                     crate::i18n::text("fade-the-label-in-smoothly"),
-                ),
-                self.toggle(
-                    c,
-                    all_monitors,
+                );
+                app.toggle(
+                    ui,
+                    spec.all_monitors,
                     Child,
                     crate::i18n::text("show-on-every-monitor"),
                     crate::i18n::text("use-the-same-appearance-across-your-screens"),
-                ),
-            ];
-            if status {
-                // The always-visible label can get in the way of content beneath it.
-                children.push(self.toggle(
-                    c,
-                    "feature.showDesktopStatusOverlay.fadeOnHover",
-                    Child,
-                    crate::i18n::text("fade-out-on-hover"),
-                    crate::i18n::text("hide-the-label-while-the-pointer-is-over-it"),
-                ));
-            } else {
-                children.push(self.number(
-                    c,
-                    "feature.showDesktopSwitchOverlay.duration",
-                    crate::i18n::text("display-time"),
-                    crate::i18n::text("milliseconds-use-0-to-keep-visible-until-the-next-switch"),
-                    0.,
-                    60000.,
-                ));
-            }
-            let preview_enabled = self.settings.bool(feature);
-            children.push(
-                self.setting_row(
-                    Child,
-                    crate::i18n::text("preview-on-desktop"),
-                    crate::i18n::text("try-the-current-appearance-and-placement"),
-                    "",
-                    preview_enabled,
-                    Button::new()
-                        .is_enabled(preview_enabled)
-                        .on_click(c.callback(move |()| Message::Preview(status)))
-                        .content(crate::i18n::text("preview")),
-                ),
-            );
-            rows.extend([
-                group_title(title),
-                self.toggle_group(
-                    c,
-                    feature,
-                    "\u{E7F4}",
-                    if status {
-                        crate::i18n::text("show-desktop-name")
-                    } else {
-                        crate::i18n::text("show-desktop-notification")
-                    },
-                    if status {
-                        crate::i18n::text("keep-the-current-desktop-name-visible")
-                    } else {
-                        crate::i18n::text("briefly-show-the-desktop-name-after-switching")
-                    },
-                    children,
-                ),
-            ]);
+                );
+                if spec.status {
+                    app.toggle(
+                        ui,
+                        "feature.showDesktopStatusOverlay.fadeOnHover",
+                        Child,
+                        crate::i18n::text("fade-out-on-hover"),
+                        crate::i18n::text("hide-the-label-while-the-pointer-is-over-it"),
+                    );
+                } else {
+                    app.number(
+                        ui,
+                        "feature.showDesktopSwitchOverlay.duration",
+                        crate::i18n::text("display-time"),
+                        crate::i18n::text(
+                            "milliseconds-use-0-to-keep-visible-until-the-next-switch",
+                        ),
+                        0.0,
+                        60000.0,
+                    );
+                }
+                let meta = RowMeta {
+                    style: Child,
+                    title: crate::i18n::text("preview-on-desktop"),
+                    description: crate::i18n::text("try-the-current-appearance-and-placement"),
+                    key: "",
+                    enabled: preview_enabled,
+                };
+                app.setting_row(ui, meta, |app, ui| {
+                    if ui
+                        .add_enabled(
+                            preview_enabled,
+                            egui::Button::new(crate::i18n::text("preview")),
+                        )
+                        .clicked()
+                    {
+                        app.pending_actions.push(Action::Preview(spec.status));
+                    }
+                });
+            });
         }
-        section(rows)
     }
-    fn shortcut(
-        &self,
-        c: &ViewContext<Self>,
-        enabled: &'static str,
-        key: &'static str,
-        title: &str,
-        description: &str,
-    ) -> View {
-        let recording = self.capture_key == Some(key);
-        let content = StackPanel::new()
-            .orientation(Orientation::Horizontal)
-            .spacing(16.)
-            .children((
-                Button::new()
-                    .min_width(160.)
-                    .is_enabled(self.enabled(key))
-                    .style(if recording {
-                        ButtonStyle::Accent
-                    } else {
-                        ButtonStyle::Default
-                    })
-                    .automation_name(crate::i18n::format(
-                        "change-shortcut",
-                        &[("title", (title).to_string().into())],
-                    ))
-                    .on_click(c.callback(move |()| Message::Capture(key)))
-                    .content(if recording {
-                        crate::i18n::text("press-shortcut")
-                    } else {
-                        self.settings.get(key)
-                    }),
-                switch()
-                    .is_on(self.settings.bool(enabled))
-                    .is_enabled(self.enabled(enabled))
-                    .automation_name(crate::i18n::format(
-                        "enable-setting",
-                        &[("title", (title).to_string().into())],
-                    ))
-                    .on_toggled(c.callback(move |v: bool| Message::Set(enabled, v.to_string()))),
-            ));
-        self.row(Card("\u{E765}"), title, description, key, content)
-    }
-    fn hotkeys(&self, c: &ViewContext<Self>) -> View {
-        section(vec![
-            description_text(crate::i18n::text(
-                "click-a-shortcut-to-record-a-new-key-combination-use-ctrl-alt-shift-or-w",
-            )),
-            InfoBar::new()
-                .is_open(true)
-                .is_closable(false)
-                .severity(InfoBarSeverity::Informational)
-                .title(crate::i18n::text("some-shortcuts-belong-to-windows"))
-                .message(crate::i18n::text(
-                    "windows-reserves-some-key-combinations-for-itself-such-as-win-l-or-ctrl",
+    fn page_hotkeys(&mut self, ui: &mut egui::Ui) {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(crate::i18n::text(
+                    "click-a-shortcut-to-record-a-new-key-combination-use-ctrl-alt-shift-or-w",
                 ))
-                .margin(Thickness::new(0., 8., 0., 0.))
-                .into(),
-            group_title(crate::i18n::text("switch-desktops")),
-            self.shortcut(
-                c,
-                "feature.useHotKeyToJumpToPreviousDesktop",
-                "feature.useHotKeyToJumpToPreviousDesktop.hotkey",
-                crate::i18n::text("most-recent-desktop"),
-                crate::i18n::text("toggle-between-the-two-desktops-you-used-most-recently"),
+                .size(12.5)
+                .weak(),
+            )
+            .wrap(),
+        );
+        info_banner(
+            ui,
+            crate::i18n::text("some-shortcuts-belong-to-windows"),
+            crate::i18n::text(
+                "windows-reserves-some-key-combinations-for-itself-such-as-win-l-or-ctrl",
             ),
-            self.shortcut(
-                c,
-                "feature.useHotKeyToSwitchDesktopForward",
-                "feature.useHotKeyToSwitchDesktopForward.hotkey",
-                crate::i18n::text("next-desktop"),
-                crate::i18n::text("move-one-desktop-to-the-right"),
-            ),
-            self.shortcut(
-                c,
-                "feature.useHotKeyToSwitchDesktopBackward",
-                "feature.useHotKeyToSwitchDesktopBackward.hotkey",
-                crate::i18n::text("previous-desktop"),
-                crate::i18n::text("move-one-desktop-to-the-left"),
-            ),
-            group_title(crate::i18n::text("jump-to-a-desktop-number")),
-            self.toggle_group(
-                c,
-                "feature.useHotKeyToJumpToDesktopNumber",
-                "\u{E8EF}",
-                crate::i18n::text("number-shortcuts"),
-                crate::i18n::text("jump-directly-to-desktops-1-9"),
-                vec![
-                    self.choice(
-                        c,
-                        "feature.useHotKeyToJumpToDesktopNumber.hotkey",
-                        Child,
-                        crate::i18n::text("modifier-keys"),
-                        crate::i18n::text("hold-these-keys-while-pressing-a-desktop-number"),
-                        &[
-                            ("Alt", "Alt"),
-                            ("Ctrl + Alt", "Ctrl + Alt"),
-                            ("Ctrl + Shift", "Ctrl + Shift"),
-                            ("Win + Alt", "Win + Alt"),
-                            ("Ctrl + Alt + Shift", "Ctrl + Alt + Shift"),
-                        ],
-                    ),
-                    self.toggle(
-                        c,
-                        "feature.useHotKeyToJumpToDesktopNumber.useDigits",
-                        Child,
-                        crate::i18n::text("number-row"),
-                        crate::i18n::text("use-the-1-9-keys-above-the-letters"),
-                    ),
-                    self.toggle(
-                        c,
-                        "feature.useHotKeyToJumpToDesktopNumber.useNumpadDigits",
-                        Child,
-                        crate::i18n::text("number-pad"),
-                        crate::i18n::text("use-the-1-9-keys-on-the-number-pad"),
-                    ),
-                    self.toggle(
-                        c,
-                        "feature.useHotKeyToJumpToDesktopNumber.useFunctionKeys",
-                        Child,
-                        crate::i18n::text("function-keys"),
-                        crate::i18n::text("use-f1-f9-to-select-the-corresponding-desktop"),
-                    ),
-                ],
-            ),
-        ])
+        );
+        group_title(ui, crate::i18n::text("switch-desktops"));
+        self.shortcut(
+            ui,
+            "feature.useHotKeyToJumpToPreviousDesktop",
+            "feature.useHotKeyToJumpToPreviousDesktop.hotkey",
+            crate::i18n::text("most-recent-desktop"),
+            crate::i18n::text("toggle-between-the-two-desktops-you-used-most-recently"),
+        );
+        self.shortcut(
+            ui,
+            "feature.useHotKeyToSwitchDesktopForward",
+            "feature.useHotKeyToSwitchDesktopForward.hotkey",
+            crate::i18n::text("next-desktop"),
+            crate::i18n::text("move-one-desktop-to-the-right"),
+        );
+        self.shortcut(
+            ui,
+            "feature.useHotKeyToSwitchDesktopBackward",
+            "feature.useHotKeyToSwitchDesktopBackward.hotkey",
+            crate::i18n::text("previous-desktop"),
+            crate::i18n::text("move-one-desktop-to-the-left"),
+        );
+        group_title(ui, crate::i18n::text("jump-to-a-desktop-number"));
+        self.toggle_group(
+            ui,
+            "feature.useHotKeyToJumpToDesktopNumber",
+            crate::i18n::text("number-shortcuts"),
+            crate::i18n::text("jump-directly-to-desktops-1-9"),
+            |app, ui| {
+                app.choice(
+                    ui,
+                    "feature.useHotKeyToJumpToDesktopNumber.hotkey",
+                    Child,
+                    crate::i18n::text("modifier-keys"),
+                    crate::i18n::text("hold-these-keys-while-pressing-a-desktop-number"),
+                    &MODIFIERS,
+                );
+                app.toggle(
+                    ui,
+                    "feature.useHotKeyToJumpToDesktopNumber.useDigits",
+                    Child,
+                    crate::i18n::text("number-row"),
+                    crate::i18n::text("use-the-1-9-keys-above-the-letters"),
+                );
+                app.toggle(
+                    ui,
+                    "feature.useHotKeyToJumpToDesktopNumber.useNumpadDigits",
+                    Child,
+                    crate::i18n::text("number-pad"),
+                    crate::i18n::text("use-the-1-9-keys-on-the-number-pad"),
+                );
+                app.toggle(
+                    ui,
+                    "feature.useHotKeyToJumpToDesktopNumber.useFunctionKeys",
+                    Child,
+                    crate::i18n::text("function-keys"),
+                    crate::i18n::text("use-f1-f9-to-select-the-corresponding-desktop"),
+                );
+            },
+        );
     }
-    fn advanced(&self, c: &ViewContext<Self>) -> View {
-        section(vec![
-            self.row(
-                Card("\u{E8B7}"),
-                crate::i18n::text("configuration-and-logs"),
-                crate::i18n::text("open-the-folder-containing-your-settings-and-app-log"),
-                "",
-                Button::new()
-                    .on_click(c.callback(|()| Message::Folder))
-                    .content(crate::i18n::text("open-folder")),
-            ),
-            self.text_setting(
-                c,
-                "theme.icons.font",
-                crate::i18n::text("tray-font"),
-                crate::i18n::text("the-font-used-for-desktop-numbers"),
-            ),
-            self.text_setting(
-                c,
-                "theme.overlay.font",
-                crate::i18n::text("notification-font"),
-                crate::i18n::text("the-font-used-for-switch-notifications"),
-            ),
-            self.text_setting(
-                c,
-                "theme.status.font",
-                crate::i18n::text("status-font"),
-                crate::i18n::text("the-font-used-for-the-permanent-label"),
-            ),
-            self.row(
-                Card("\u{E943}"),
-                crate::i18n::text("configuration-editor"),
-                crate::i18n::text(
+    fn page_advanced(&mut self, ui: &mut egui::Ui) {
+        self.row(
+            ui,
+            RowMeta {
+                style: Card,
+                title: crate::i18n::text("configuration-and-logs"),
+                description: crate::i18n::text(
+                    "open-the-folder-containing-your-settings-and-app-log",
+                ),
+                key: "",
+                enabled: true,
+            },
+            |app, ui| {
+                if ui.button(crate::i18n::text("open-folder")).clicked() {
+                    app.pending_actions.push(Action::Folder);
+                }
+            },
+        );
+        self.text_setting(
+            ui,
+            "theme.icons.font",
+            crate::i18n::text("tray-font"),
+            crate::i18n::text("the-font-used-for-desktop-numbers"),
+        );
+        self.text_setting(
+            ui,
+            "theme.overlay.font",
+            crate::i18n::text("notification-font"),
+            crate::i18n::text("the-font-used-for-switch-notifications"),
+        );
+        self.text_setting(
+            ui,
+            "theme.status.font",
+            crate::i18n::text("status-font"),
+            crate::i18n::text("the-font-used-for-the-permanent-label"),
+        );
+        self.row(
+            ui,
+            RowMeta {
+                style: Card,
+                title: crate::i18n::text("configuration-editor"),
+                description: crate::i18n::text(
                     "edit-all-settings-colors-and-custom-hotkeys-in-a-separate-window",
                 ),
-                "",
-                Button::new()
-                    .on_click(c.callback(|()| Message::OpenEditor))
-                    .content(crate::i18n::text("open-editor")),
-            ),
-        ])
+                key: "",
+                enabled: true,
+            },
+            |app, ui| {
+                if ui.button(crate::i18n::text("open-editor")).clicked() {
+                    app.pending_actions.push(Action::OpenEditor);
+                }
+            },
+        );
     }
-    fn about(&self, c: &ViewContext<Self>) -> View {
-        let link = |title: &str, url: &'static str| {
-            Button::new()
-                .on_click(c.callback(move |()| Message::Link(url)))
-                .content(title)
-        };
-        section(vec![
-            card(StackPanel::new().spacing(16.).children((
-                Border::new().width(80.).height(80.).corner_radius(16.).background(ThemeBrush::Accent).horizontal_alignment(HorizontalAlignment::Left)
-                    .content(Canvas::new().width(48.).height(40.).children((
-                        Border::new().canvas_left(0.).canvas_top(0.).width(36.).height(28.).corner_radius(3.).border_brush(Color::rgb(255,255,255)).border_thickness(2.),
-                        Border::new().canvas_left(12.).canvas_top(12.).width(36.).height(28.).corner_radius(3.).background(ThemeBrush::Accent).border_brush(Color::rgb(255,255,255)).border_thickness(2.)
-                    ))),
-                TextBlock::new().text("Windows Virtual Desktop Helper").font_size(24.).font_weight(FontWeight::SEMI_BOLD).text_wrapping(TextWrapping::Wrap),
-                description_text(&crate::i18n::format("version-credit", &[("version", (env!("CARGO_PKG_VERSION")).to_string().into())])),
-                TextBlock::new().text(crate::i18n::text("know-which-desktop-you-re-on-move-between-workspaces-with-tray-icons-des")).text_wrapping(TextWrapping::Wrap),
-                StackPanel::new().orientation(Orientation::Horizontal).spacing(8.).children((link(crate::i18n::text("view-on-github"), "https://github.com/dankrusi/WindowsVirtualDesktopHelper"), link(crate::i18n::text("donate"), "https://www.paypal.com/donate/?hosted_button_id=BG5FYMAHFG9V6")))
-            ))),
-            group_title(crate::i18n::text("support-and-diagnostics")),
-            self.row(Card("\u{E119}"), crate::i18n::text("contact"), "dan@dankrusi.com", "", link(crate::i18n::text("email-dan"), "mailto:dan@dankrusi.com")),
-            self.row(Card("\u{E8A5}"), crate::i18n::text("report-an-issue"), crate::i18n::text("share-a-bug-report-or-suggest-an-improvement"), "", link(crate::i18n::text("github-issues"), "https://github.com/dankrusi/WindowsVirtualDesktopHelper/issues")),
-            self.row(Card("\u{E9D9}"), crate::i18n::text("application-log"), crate::i18n::text("view-recent-activity-and-connection-errors"), "", Button::new().on_click(c.callback(|()| Message::Log)).content(crate::i18n::text("show-log"))),
-            self.row(Card("\u{E713}"), crate::i18n::text("configuration"), crate::i18n::text("inspect-settings-colors-and-custom-shortcuts"), "", Button::new().on_click(c.callback(|()| Message::Page(Some("advanced".into())))).content(crate::i18n::text("show-configuration"))),
-            group_title(crate::i18n::text("open-source")),
-            card(StackPanel::new().spacing(8.).children((
-                TextBlock::new().text(crate::i18n::text("made-with-rust-and-microsoft-winui-3")).font_weight(FontWeight::SEMI_BOLD),
-                description_text("GPL-3.0. VirtualDesktopAPI: MIT. Windows bindings and windows-reactor: MIT / Apache-2.0. rustc-hash: Apache-2.0 / MIT. uuid: MIT. sha1_smol: BSD-3-Clause. Fluent, unic-langid, unicode-segmentation: MIT / Apache-2.0."),
-                link(crate::i18n::text("license-and-source"), "https://github.com/dankrusi/WindowsVirtualDesktopHelper")
-            )))
-        ])
-    }
-    fn hero(&self) -> View {
-        card(self.tray_preview.view())
+    fn page_about(&mut self, ui: &mut egui::Ui) {
+        let dark = self.dark();
+        card_frame(dark).show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 10.0;
+                let (badge, _) =
+                    ui.allocate_exact_size(egui::vec2(68.0, 68.0), egui::Sense::hover());
+                let accent = ui.visuals().selection.bg_fill;
+                let p = ui.painter();
+                p.rect_filled(badge, egui::CornerRadius::same(14), accent);
+                let stroke = egui::Stroke::new(2.0, egui::Color32::WHITE);
+                let r1 = egui::Rect::from_min_size(
+                    badge.min + egui::vec2(14.0, 16.0),
+                    egui::vec2(28.0, 22.0),
+                );
+                let r2 = egui::Rect::from_min_size(
+                    badge.min + egui::vec2(26.0, 28.0),
+                    egui::vec2(28.0, 22.0),
+                );
+                p.rect_stroke(r1, egui::CornerRadius::same(3), stroke, egui::StrokeKind::Inside);
+                p.rect_filled(r2, egui::CornerRadius::same(3), accent);
+                p.rect_stroke(r2, egui::CornerRadius::same(3), stroke, egui::StrokeKind::Inside);
+                ui.label(
+                    egui::RichText::new("Windows Virtual Desktop Helper")
+                        .size(22.0)
+                        .strong(),
+                );
+                let credit = crate::i18n::format(
+                    "version-credit",
+                    &[("version", env!("CARGO_PKG_VERSION").into())],
+                );
+                ui.label(egui::RichText::new(credit).size(12.5).weak());
+                ui.add(
+                    egui::Label::new(crate::i18n::text(
+                        "know-which-desktop-you-re-on-move-between-workspaces-with-tray-icons-des",
+                    ))
+                    .wrap(),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button(crate::i18n::text("view-on-github")).clicked() {
+                        self.pending_actions.push(Action::Link(
+                            "https://github.com/dankrusi/WindowsVirtualDesktopHelper",
+                        ));
+                    }
+                    if ui.button(crate::i18n::text("donate")).clicked() {
+                        self.pending_actions.push(Action::Link(
+                            "https://www.paypal.com/donate/?hosted_button_id=BG5FYMAHFG9V6",
+                        ));
+                    }
+                });
+            });
+        });
+        group_title(ui, crate::i18n::text("support-and-diagnostics"));
+        self.row(
+            ui,
+            RowMeta {
+                style: Card,
+                title: crate::i18n::text("contact"),
+                description: "dan@dankrusi.com",
+                key: "",
+                enabled: true,
+            },
+            |app, ui| {
+                if ui.button(crate::i18n::text("email-dan")).clicked() {
+                    app.pending_actions
+                        .push(Action::Link("mailto:dan@dankrusi.com"));
+                }
+            },
+        );
+        self.row(
+            ui,
+            RowMeta {
+                style: Card,
+                title: crate::i18n::text("report-an-issue"),
+                description: crate::i18n::text("share-a-bug-report-or-suggest-an-improvement"),
+                key: "",
+                enabled: true,
+            },
+            |app, ui| {
+                if ui.button(crate::i18n::text("github-issues")).clicked() {
+                    app.pending_actions.push(Action::Link(
+                        "https://github.com/dankrusi/WindowsVirtualDesktopHelper/issues",
+                    ));
+                }
+            },
+        );
+        self.row(
+            ui,
+            RowMeta {
+                style: Card,
+                title: crate::i18n::text("application-log"),
+                description: crate::i18n::text("view-recent-activity-and-connection-errors"),
+                key: "",
+                enabled: true,
+            },
+            |app, ui| {
+                if ui.button(crate::i18n::text("show-log")).clicked() {
+                    app.pending_actions.push(Action::Log);
+                }
+            },
+        );
+        self.row(
+            ui,
+            RowMeta {
+                style: Card,
+                title: crate::i18n::text("configuration"),
+                description: crate::i18n::text("inspect-settings-colors-and-custom-shortcuts"),
+                key: "",
+                enabled: true,
+            },
+            |app, ui| {
+                if ui.button(crate::i18n::text("show-configuration")).clicked() {
+                    app.pending_actions.push(Action::Page("advanced"));
+                }
+            },
+        );
+        group_title(ui, crate::i18n::text("open-source"));
+        card_frame(dark).show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.label(egui::RichText::new("Made with Rust and egui").strong());
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(
+                            "GPL-3.0. VirtualDesktopAPI: MIT. windows-sys: MIT / Apache-2.0. \
+                             eframe / egui: MIT / Apache-2.0. uuid: MIT. Fluent, unic-langid, \
+                             unicode-segmentation: MIT / Apache-2.0.",
+                        )
+                        .size(12.0)
+                        .weak(),
+                    )
+                    .wrap(),
+                );
+                if ui.button(crate::i18n::text("license-and-source")).clicked() {
+                    self.pending_actions.push(Action::Link(
+                        "https://github.com/dankrusi/WindowsVirtualDesktopHelper",
+                    ));
+                }
+            });
+        });
     }
 }
-impl Drop for SettingsUi {
+
+impl Drop for SettingsApp {
     fn drop(&mut self) {
-        self.cancel_auto_preview();
+        self.auto_preview_at = None;
         self.flush();
     }
 }
+
+impl eframe::App for SettingsApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_events();
+        self.tick_timers(ctx);
+        self.fonts.apply_if_needed(ctx);
+        let dark = self.dark();
+        let os_dark = registry::apps_dark();
+        let theme = self.settings.get("general.theme");
+        let locale = crate::i18n::locale();
+        apply_theme(ctx, dark);
+        if self.caption_theme != theme
+            || self.caption_locale != locale
+            || self.caption_os_dark != os_dark
+        {
+            super::settings_process::update_caption(&self.settings);
+            self.caption_theme = theme.to_string();
+            self.caption_locale = locale.to_string();
+            self.caption_os_dark = os_dark;
+        }
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.editor.is_open()
+            && self.editor.is_dirty()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.editor.request_close();
+        }
+        let nav_bg = if dark {
+            egui::Color32::from_rgb(32, 32, 32)
+        } else {
+            egui::Color32::from_rgb(240, 240, 240)
+        };
+        let content_bg = if dark {
+            egui::Color32::from_rgb(28, 28, 28)
+        } else {
+            egui::Color32::from_rgb(245, 245, 245)
+        };
+        let compact = ctx.screen_rect().width() < 860.0;
+        let nav_width = if compact { 168.0 } else { 220.0 };
+        egui::SidePanel::left("nav_pane")
+            .exact_width(nav_width)
+            .resizable(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(nav_bg)
+                    .inner_margin(egui::Margin::symmetric(10, 16)),
+            )
+            .show(ctx, |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for (id, label_key) in PAGES {
+                        let selected = self.page == id;
+                        let fill = if selected {
+                            if dark {
+                                egui::Color32::from_rgb(48, 48, 48)
+                            } else {
+                                egui::Color32::from_rgb(225, 225, 225)
+                            }
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        };
+                        let btn = egui::Button::new(
+                            egui::RichText::new(crate::i18n::text(label_key)).size(14.0),
+                        )
+                        .fill(fill)
+                        .frame(selected)
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .min_size(egui::vec2(ui.available_width(), 34.0));
+                        if ui.add(btn).clicked() {
+                            self.pending_actions.push(Action::Page(id));
+                        }
+                    }
+                });
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(concat!(
+                            "Virtual Desktop Helper ",
+                            env!("CARGO_PKG_VERSION")
+                        ))
+                        .size(11.5)
+                        .weak(),
+                    );
+                });
+            });
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(content_bg)
+                    .inner_margin(egui::Margin::same(0)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::Frame::NONE
+                            .inner_margin(egui::Margin::symmetric(28, 22))
+                            .show(ui, |ui| {
+                                let max_w = ui.available_width().min(900.0);
+                                ui.set_max_width(max_w);
+                                ui.spacing_mut().item_spacing.y = 8.0;
+                                let title = PAGES
+                                    .iter()
+                                    .find(|p| p.0 == self.page)
+                                    .map(|p| crate::i18n::text(p.1))
+                                    .unwrap_or_else(|| crate::i18n::text("general"));
+                                let description = match self.page.as_str() {
+                                    "tray" => crate::i18n::text(
+                                        "know-where-you-are-without-opening-task-view",
+                                    ),
+                                    "overlays" => crate::i18n::text(
+                                        "choose-when-and-where-desktop-names-appear",
+                                    ),
+                                    "hotkeys" => crate::i18n::text(
+                                        "move-between-desktops-without-leaving-the-keyboard",
+                                    ),
+                                    "advanced" => crate::i18n::text(
+                                        "fine-tune-your-setup-and-manage-configuration",
+                                    ),
+                                    "about" => crate::i18n::text(
+                                        "a-little-more-clarity-for-your-windows-desktops",
+                                    ),
+                                    _ => crate::i18n::text(
+                                        "make-your-virtual-desktops-feel-like-home",
+                                    ),
+                                };
+                                ui.label(egui::RichText::new(title).size(26.0).strong());
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(description).size(12.5).weak(),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(6.0);
+                                if !self.error.is_empty()
+                                    && error_banner(
+                                        ui,
+                                        crate::i18n::text("change-wasn-t-saved"),
+                                        &self.error,
+                                        true,
+                                    )
+                                {
+                                    self.error.clear();
+                                }
+                                match self.page.as_str() {
+                                    "tray" => self.page_tray(ui),
+                                    "overlays" => self.page_overlays(ui),
+                                    "hotkeys" => self.page_hotkeys(ui),
+                                    "advanced" => self.page_advanced(ui),
+                                    "about" => self.page_about(ui),
+                                    _ => self.page_general(ui),
+                                }
+                                ui.add_space(16.0);
+                            });
+                    });
+            });
+        self.run_actions(ctx);
+        if let Some(saved) = self.editor.show(ctx, &self.settings, self.parent as HWND) {
+            self.accept(saved);
+        }
+    }
+}
+
+pub(super) fn effective_dark(settings: &Settings) -> bool {
+    match settings.get("general.theme") {
+        "dark" => true,
+        "light" => false,
+        _ => registry::apps_dark(),
+    }
+}
+
+pub(super) fn apply_theme(ctx: &egui::Context, dark: bool) {
+    let mut visuals = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    if dark {
+        visuals.panel_fill = egui::Color32::from_rgb(28, 28, 28);
+        visuals.window_fill = egui::Color32::from_rgb(36, 36, 36);
+        visuals.extreme_bg_color = egui::Color32::from_rgb(22, 22, 22);
+        visuals.selection.bg_fill = egui::Color32::from_rgb(0, 120, 212);
+        visuals.widgets.noninteractive.bg_stroke =
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(56, 56, 56));
+    } else {
+        visuals.panel_fill = egui::Color32::from_rgb(245, 245, 245);
+        visuals.window_fill = egui::Color32::from_rgb(250, 250, 250);
+        visuals.extreme_bg_color = egui::Color32::from_rgb(255, 255, 255);
+        visuals.selection.bg_fill = egui::Color32::from_rgb(0, 103, 192);
+        visuals.widgets.noninteractive.bg_stroke =
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(220, 220, 220));
+    }
+    let r = egui::CornerRadius::same(5);
+    visuals.widgets.inactive.corner_radius = r;
+    visuals.widgets.hovered.corner_radius = r;
+    visuals.widgets.active.corner_radius = r;
+    ctx.set_visuals(visuals);
+}
+
+fn card_frame(dark: bool) -> egui::Frame {
+    let (fill, stroke) = if dark {
+        (
+            egui::Color32::from_rgb(43, 43, 43),
+            egui::Color32::from_rgb(58, 58, 58),
+        )
+    } else {
+        (
+            egui::Color32::from_rgb(252, 252, 252),
+            egui::Color32::from_rgb(226, 226, 226),
+        )
+    };
+    egui::Frame::NONE
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0, stroke))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(18, 14))
+}
+
+fn group_title(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(10.0);
+    ui.label(egui::RichText::new(text).size(14.0).strong());
+}
+
+fn toggle_switch(ui: &mut egui::Ui, on: bool, enabled: bool) -> egui::Response {
+    let desired = egui::vec2(40.0, 20.0);
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(desired, sense);
+    if ui.is_rect_visible(rect) {
+        let dark = ui.visuals().dark_mode;
+        let accent = ui.visuals().selection.bg_fill;
+        let track_fill = if on {
+            if enabled {
+                accent
+            } else {
+                accent.linear_multiply(0.45)
+            }
+        } else if dark {
+            egui::Color32::from_rgb(58, 58, 58)
+        } else {
+            egui::Color32::from_rgb(220, 220, 220)
+        };
+        let border = if on {
+            track_fill
+        } else if enabled {
+            ui.visuals().weak_text_color()
+        } else {
+            ui.visuals().weak_text_color().linear_multiply(0.45)
+        };
+        let radius = egui::CornerRadius::same(10);
+        ui.painter().rect_filled(rect, radius, track_fill);
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            egui::Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+        let knob_x = if on {
+            rect.right() - 10.0
+        } else {
+            rect.left() + 10.0
+        };
+        let knob_color = if on {
+            if enabled {
+                egui::Color32::WHITE
+            } else {
+                egui::Color32::from_white_alpha(170)
+            }
+        } else if enabled {
+            ui.visuals().text_color()
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        ui.painter()
+            .circle_filled(egui::pos2(knob_x, rect.center().y), 6.0, knob_color);
+    }
+    response
+}
+
+pub(super) fn error_banner(ui: &mut egui::Ui, title: &str, message: &str, closable: bool) -> bool {
+    let dark = ui.visuals().dark_mode;
+    let (bg, border) = if dark {
+        (
+            egui::Color32::from_rgb(68, 39, 38),
+            egui::Color32::from_rgb(138, 68, 66),
+        )
+    } else {
+        (
+            egui::Color32::from_rgb(253, 231, 233),
+            egui::Color32::from_rgb(225, 160, 165),
+        )
+    };
+    let mut dismissed = false;
+    egui::Frame::NONE
+        .fill(bg)
+        .stroke(egui::Stroke::new(1.0, border))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new(title).strong());
+                    ui.add(egui::Label::new(egui::RichText::new(message).size(12.5)).wrap());
+                });
+                if closable {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("×").clicked() {
+                            dismissed = true;
+                        }
+                    });
+                }
+            });
+        });
+    dismissed
+}
+
+fn info_banner(ui: &mut egui::Ui, title: &str, message: &str) {
+    let _ = info_banner_with_action(ui, title, message, "");
+}
+
+fn info_banner_with_action(ui: &mut egui::Ui, title: &str, message: &str, action: &str) -> bool {
+    let dark = ui.visuals().dark_mode;
+    let (bg, border) = if dark {
+        (
+            egui::Color32::from_rgb(40, 48, 58),
+            egui::Color32::from_rgb(68, 86, 108),
+        )
+    } else {
+        (
+            egui::Color32::from_rgb(235, 243, 252),
+            egui::Color32::from_rgb(185, 210, 238),
+        )
+    };
+    let mut clicked = false;
+    egui::Frame::NONE
+        .fill(bg)
+        .stroke(egui::Stroke::new(1.0, border))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let text_w = if action.is_empty() {
+                    ui.available_width()
+                } else {
+                    (ui.available_width() - 96.0).max(120.0)
+                };
+                ui.allocate_ui_with_layout(
+                    egui::vec2(text_w, 0.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.label(egui::RichText::new(title).strong());
+                        ui.add(egui::Label::new(egui::RichText::new(message).size(12.0)).wrap());
+                    },
+                );
+                if !action.is_empty() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(action).clicked() {
+                            clicked = true;
+                        }
+                    });
+                }
+            });
+        });
+    clicked
+}
+
 fn switch_preview_changed(before: &Settings, after: &Settings) -> bool {
     DEFAULTS.iter().any(|(key, _)| {
         (*key == "feature.showDesktopSwitchOverlay"
@@ -1538,47 +2024,50 @@ fn switch_preview_changed(before: &Settings, after: &Settings) -> bool {
             && before.get(key) != after.get(key)
     })
 }
-fn switch() -> ToggleSwitch {
-    // Constrain WinUI's default On/Off content area to the actual switch track.
-    ToggleSwitch::new()
-        .min_width(40.)
-        .width(40.)
-        .horizontal_alignment(HorizontalAlignment::Right)
+
+struct Apartment;
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe {
+            CoUninitialize();
+        }
+    }
 }
-fn card(content: View) -> View {
-    Border::new()
-        .background(ThemeBrush::CardBackground)
-        .border_brush(ThemeBrush::CardStroke)
-        .border_thickness(1.)
-        .corner_radius(8.)
-        .padding(20.)
-        .content(content)
-}
-fn description_text(text: &str) -> View {
-    TextBlock::new()
-        .text(text)
-        .font_size(12.)
-        .opacity(0.72)
-        .text_wrapping(TextWrapping::Wrap)
-        .into()
-}
-fn group_title(text: &str) -> View {
-    TextBlock::new()
-        .text(text)
-        .font_size(14.)
-        .font_weight(FontWeight::SEMI_BOLD)
-        .margin(Thickness::new(0., 12., 0., 4.))
-        .into()
-}
-fn section(views: Vec<View>) -> View {
-    StackPanel::new()
-        .spacing(4.)
-        .keyed_children(views.into_iter().enumerate().map(|(i, v)| (i as u64, v)))
-}
+
 pub fn run() -> Result<(), String> {
     let settings = Settings::load()?;
-    App::run_component::<SettingsUi>(settings)
-        .map_err(|e| crate::i18n::format("winui-start-error", &[("error", (e).to_string().into())]))
+    let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+    if hr < 0 {
+        return Err(crate::i18n::format(
+            "com-init-error",
+            &[("code", format!("{hr:X}").into())],
+        ));
+    }
+    let _apartment = Apartment;
+    let width = settings
+        .get("ui-width")
+        .parse::<f32>()
+        .unwrap_or(1080.0)
+        .clamp(680.0, 1600.0);
+    let height = settings
+        .get("ui-height")
+        .parse::<f32>()
+        .unwrap_or(780.0)
+        .clamp(540.0, 2400.0);
+    let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Wgpu,
+        viewport: egui::ViewportBuilder::default()
+            .with_title(crate::i18n::text("settings-virtual-desktop-helper"))
+            .with_inner_size([width, height])
+            .with_min_inner_size([680.0, 540.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Windows Virtual Desktop Helper Settings",
+        options,
+        Box::new(move |cc| Ok(Box::new(SettingsApp::new(cc, settings)))),
+    )
+    .map_err(|e| format!("Settings could not start: {e}"))
 }
 
 #[cfg(test)]

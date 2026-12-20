@@ -4,14 +4,15 @@ use crate::{
     platform::{desktop::Snapshot, events::DESKTOP_CHANGED, recovery::DesktopConnection, wide},
     settings::Settings,
 };
-use windows_reactor::*;
+use eframe::egui;
 use windows_sys::Win32::{
     Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW,
     UI::WindowsAndMessaging::*,
 };
 
 const PREVIEW_RETRY: usize = 7;
-pub const DESKTOP_BLUE: Color = Color::rgb(28, 57, 89);
+pub const DESKTOP_BLUE: egui::Color32 = egui::Color32::from_rgb(28, 57, 89);
+
 /// Previews show Previous on the left and Next on the right, with the desktop number and
 /// initial between them. Windows decides the real tray order; this is the suggested layout.
 fn preview_order(id: u32) -> u32 {
@@ -22,24 +23,47 @@ fn preview_order(id: u32) -> u32 {
         id => id,
     }
 }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refresh {
     Change,
     Restart,
     Retry,
 }
+
+struct OverlayLayer {
+    rect_norm: egui::Rect,
+    image: egui::ColorImage,
+    texture: Option<egui::TextureHandle>,
+}
+
+struct MonitorLayout {
+    screen: RECT,
+    work: RECT,
+    taskbar: RECT,
+}
+
 pub struct Preview {
     snapshot: Option<Snapshot>,
     observer: Option<Observer>,
-    images: Vec<(u32, EncodedImage)>,
+    icon_images: Vec<(u32, egui::ColorImage)>,
+    icon_textures: Vec<(u32, egui::TextureHandle)>,
+    overlay_cache: Vec<OverlayLayer>,
+    textures_dirty: bool,
+    desktop_cache_dirty: bool,
     metrics: tray::Metrics,
 }
+
 impl Preview {
     pub fn new(settings: &Settings, changed: impl Fn(Option<Refresh>) + 'static) -> Self {
         let mut result = Self {
             snapshot: None,
             observer: Observer::new(changed).ok(),
-            images: Vec::new(),
+            icon_images: Vec::new(),
+            icon_textures: Vec::new(),
+            overlay_cache: Vec::new(),
+            textures_dirty: true,
+            desktop_cache_dirty: true,
             metrics: tray::metrics(),
         };
         result.refresh(settings, Refresh::Change);
@@ -62,7 +86,7 @@ impl Preview {
     }
     pub fn render(&mut self, settings: &Settings) {
         self.metrics = tray::metrics();
-        self.images = self
+        self.icon_images = self
             .snapshot
             .as_ref()
             .map(|snap| {
@@ -70,12 +94,14 @@ impl Preview {
                     .into_iter()
                     .map(|(id, label, enabled)| {
                         let pixels = tray::pixels(&label, settings, enabled, id >= 3, self.metrics);
-                        (id, EncodedImage::new(bitmap(self.metrics.size, &pixels)))
+                        (id, color_image(self.metrics.size, self.metrics.size, &pixels))
                     })
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        self.images.sort_by_key(|(id, _)| preview_order(*id));
+        self.icon_images.sort_by_key(|(id, _)| preview_order(*id));
+        self.textures_dirty = true;
+        self.desktop_cache_dirty = true;
     }
     pub fn desktop_name(&self) -> &str {
         self.snapshot
@@ -83,97 +109,173 @@ impl Preview {
             .map(|s| s.active().name.as_str())
             .unwrap_or(crate::i18n::text("desktop-preview"))
     }
-    pub fn view(&self) -> View {
-        let Some(snapshot) = &self.snapshot else {
-            return TextBlock::new()
-                .text(crate::i18n::text(
-                    "tray-preview-is-unavailable-until-the-desktop-connection-is-restored",
-                ))
-                .text_wrapping(TextWrapping::Wrap)
-                .into();
-        };
-        let size = self.metrics.size as f64 * 96. / self.metrics.dpi as f64;
-        StackPanel::new().spacing(12.).children((
-            TextBlock::new()
-                .text(crate::i18n::text("current-tray-icons"))
-                .font_size(20.)
-                .font_weight(FontWeight::SEMI_BOLD),
-            TextBlock::new()
-                .text(crate::i18n::format(
-                    "tray-preview-summary",
-                    &[
-                        ("number", (snapshot.current + 1).into()),
-                        ("total", (snapshot.desktops.len()).into()),
-                        ("name", (snapshot.active().name).to_string().into()),
-                    ],
-                ))
-                .text_wrapping(TextWrapping::Wrap),
-            Border::new()
-                .corner_radius(8.)
-                .padding(Thickness::xy(12., 8.))
-                .horizontal_alignment(HorizontalAlignment::Left)
-                .background(if self.metrics.dark {
-                    Color::rgb(32, 32, 32)
-                } else {
-                    Color::rgb(243, 243, 243)
-                })
-                .content(
-                    StackPanel::new()
-                        .orientation(Orientation::Horizontal)
-                        .keyed_children(self.images.iter().map(|(id, data)| {
-                            (
-                                *id as u64,
-                                Border::new().width(32.).height(32.).content(
-                                    Image::new()
-                                        .source_data(data.clone())
-                                        .width(size)
-                                        .height(size)
-                                        .stretch(Stretch::Uniform)
-                                        .horizontal_alignment(HorizontalAlignment::Center)
-                                        .vertical_alignment(VerticalAlignment::Center),
-                                ),
-                            )
-                        })),
-                ),
-            self.enlarged_icons(),
-        ))
+    fn ensure_icon_textures(&mut self, ctx: &egui::Context) {
+        if !self.textures_dirty {
+            return;
+        }
+        self.icon_textures = self
+            .icon_images
+            .iter()
+            .map(|(id, image)| {
+                let handle = ctx.load_texture(
+                    format!("tray_icon_{id}"),
+                    image.clone(),
+                    egui::TextureOptions::LINEAR,
+                );
+                (*id, handle)
+            })
+            .collect();
+        self.textures_dirty = false;
     }
-    fn enlarged_icons(&self) -> View {
-        StackPanel::new().spacing(8.).children((
-            TextBlock::new()
-                .text(crate::i18n::text("icon-detail"))
-                .font_size(12.)
-                .opacity(0.65),
-            StackPanel::new()
-                .orientation(Orientation::Horizontal)
-                .spacing(12.)
-                .keyed_children(self.images.iter().map(|(id, data)| {
-                    (
-                        *id as u64,
-                        Border::new()
-                            .width(56.)
-                            .height(56.)
-                            .corner_radius(8.)
-                            .background(if self.metrics.dark {
-                                Color::rgb(32, 32, 32)
-                            } else {
-                                Color::rgb(243, 243, 243)
-                            })
-                            .content(
-                                Image::new()
-                                    .source_data(data.clone())
-                                    .width(32.)
-                                    .height(32.)
-                                    .stretch(Stretch::Uniform),
-                            ),
-                    )
-                })),
-        ))
+    fn ensure_overlay_cache(
+        &mut self,
+        ctx: &egui::Context,
+        settings: &Settings,
+        layout: &MonitorLayout,
+    ) {
+        if !self.desktop_cache_dirty {
+            return;
+        }
+        let width = (layout.screen.right - layout.screen.left) as f64;
+        let height = (layout.screen.bottom - layout.screen.top) as f64;
+        const DETAIL_SCALE: f64 = 2.25;
+        let dpi_scale = self.metrics.dpi as f64 / 96.;
+        let raster_scale = (1200. / width).min(1.);
+        let mut layers = Vec::new();
+        for status in [false, true] {
+            let feature = if status {
+                "feature.showDesktopStatusOverlay"
+            } else {
+                "feature.showDesktopSwitchOverlay"
+            };
+            if !settings.bool(feature) {
+                continue;
+            }
+            let mut appearance = super::overlay::Appearance::new(settings, status);
+            appearance.width = (appearance.width as f64 * DETAIL_SCALE).round() as i32;
+            appearance.height = (appearance.height as f64 * DETAIL_SCALE).round() as i32;
+            appearance.radius = (appearance.radius as f64 * DETAIL_SCALE).round() as i32;
+            appearance.font_size *= DETAIL_SCALE;
+            let bounds = appearance.bounds(layout.work, self.metrics.dpi);
+            let w = (((bounds.right - bounds.left) as f64 * raster_scale).round() as i32).max(1);
+            let h = (((bounds.bottom - bounds.top) as f64 * raster_scale).round() as i32).max(1);
+            let pixels = super::overlay::preview_pixels(
+                &appearance,
+                self.desktop_name(),
+                w,
+                h,
+                dpi_scale * raster_scale,
+            );
+            let image = color_image(w, h, &pixels);
+            let name = if status {
+                "overlay_preview_status"
+            } else {
+                "overlay_preview_switch"
+            };
+            let texture = ctx.load_texture(name, image.clone(), egui::TextureOptions::LINEAR);
+            let rect_norm = egui::Rect::from_min_max(
+                egui::pos2(
+                    ((bounds.left - layout.screen.left) as f64 / width) as f32,
+                    ((bounds.top - layout.screen.top) as f64 / height) as f32,
+                ),
+                egui::pos2(
+                    ((bounds.right - layout.screen.left) as f64 / width) as f32,
+                    ((bounds.bottom - layout.screen.top) as f64 / height) as f32,
+                ),
+            );
+            layers.push(OverlayLayer {
+                rect_norm,
+                image,
+                texture: Some(texture),
+            });
+        }
+        self.overlay_cache = layers;
+        self.desktop_cache_dirty = false;
+    }
+    pub fn show_tray_hero(&mut self, ui: &mut egui::Ui) {
+        let Some(snapshot) = self.snapshot.clone() else {
+            ui.label(crate::i18n::text(
+                "tray-preview-is-unavailable-until-the-desktop-connection-is-restored",
+            ));
+            return;
+        };
+        self.ensure_icon_textures(ui.ctx());
+        let size = (self.metrics.size as f64 * 96. / self.metrics.dpi as f64) as f32;
+        let strip_bg = if self.metrics.dark {
+            egui::Color32::from_rgb(32, 32, 32)
+        } else {
+            egui::Color32::from_rgb(243, 243, 243)
+        };
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 10.0;
+            ui.label(
+                egui::RichText::new(crate::i18n::text("current-tray-icons"))
+                    .size(18.0)
+                    .strong(),
+            );
+            ui.label(crate::i18n::format(
+                "tray-preview-summary",
+                &[
+                    ("number", (snapshot.current + 1).into()),
+                    ("total", (snapshot.desktops.len()).into()),
+                    ("name", (snapshot.active().name).to_string().into()),
+                ],
+            ));
+            egui::Frame::NONE
+                .fill(strip_bg)
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (_, tex) in &self.icon_textures {
+                            let (cell, _) = ui.allocate_exact_size(
+                                egui::vec2(32.0, 32.0),
+                                egui::Sense::hover(),
+                            );
+                            let icon_rect =
+                                egui::Rect::from_center_size(cell.center(), egui::vec2(size, size));
+                            ui.painter().image(
+                                tex.id(),
+                                icon_rect,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                egui::Color32::WHITE,
+                            );
+                        }
+                    });
+                });
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new(crate::i18n::text("icon-detail"))
+                    .size(12.0)
+                    .weak(),
+            );
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                for (_, tex) in &self.icon_textures {
+                    let (box_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(56.0, 56.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(box_rect, egui::CornerRadius::same(8), strip_bg);
+                    let icon_rect =
+                        egui::Rect::from_center_size(box_rect.center(), egui::vec2(32.0, 32.0));
+                    ui.painter().image(
+                        tex.id(),
+                        icon_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                }
+            });
+        });
     }
     /// Example icons for the arrange demo, styled like the real ones: Previous, number,
     /// initial, Next. They show all four even when some are turned off.
-    pub fn animation(&self, settings: &Settings) -> View {
-        // Match the Settings window theme: the demo's glyphs can only follow that theme.
+    pub fn animation_input(&self, settings: &Settings) -> (bool, Vec<egui::ColorImage>) {
+        // Match the Settings window theme: the demo's glyphs follow that theme.
         let dark = match settings.get("general.theme") {
             "dark" => true,
             "light" => false,
@@ -202,265 +304,236 @@ impl Preview {
         .into_iter()
         .map(|(label, symbol)| {
             let pixels = tray::pixels(label, settings, true, symbol, metrics);
-            EncodedImage::new(bitmap(metrics.size, &pixels))
+            color_image(metrics.size, metrics.size, &pixels)
         })
         .collect();
-        View::component::<super::tray_animation::TrayAnimation>(super::tray_animation::Input {
-            dark,
-            icons,
-        })
+        (dark, icons)
     }
-    pub fn desktop_view(&self, settings: &Settings) -> View {
-        // The primary monitor's real work area anchors both previews and overlays.
-        let (screen, mut work) = unsafe {
-            let mut info: MONITORINFO = std::mem::zeroed();
-            info.cbSize = std::mem::size_of_val(&info) as u32;
-            let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-            if GetMonitorInfoW(monitor, &mut info) != 0 {
-                (info.rcMonitor, info.rcWork)
-            } else {
-                (
-                    RECT {
-                        left: 0,
-                        top: 0,
-                        right: 1920,
-                        bottom: 1080,
-                    },
-                    RECT {
-                        left: 0,
-                        top: 0,
-                        right: 1920,
-                        bottom: 1032,
-                    },
-                )
-            }
-        };
-        let width = (screen.right - screen.left) as f64;
-        let height = (screen.bottom - screen.top) as f64;
+    pub fn show_desktop_preview(&mut self, ui: &mut egui::Ui, settings: &Settings) {
+        let layout = monitor_layout();
+        self.ensure_icon_textures(ui.ctx());
+        self.ensure_overlay_cache(ui.ctx(), settings, &layout);
+        let screen_w = (layout.screen.right - layout.screen.left) as f32;
+        let screen_h = (layout.screen.bottom - layout.screen.top) as f32;
+        let aspect = (screen_w / screen_h.max(1.0)).max(0.5);
+        let avail_w = ui.available_width().max(120.0);
+        let max_h = 300.0_f32;
+        let draw_w = avail_w.min(max_h * aspect);
+        let draw_h = draw_w / aspect;
+        let scale = draw_w / screen_w.max(1.0);
         let dark = self.metrics.dark;
-        // Enlarge details in the miniature without changing real overlay settings.
-        const DETAIL_SCALE: f64 = 2.25;
-        let edge = |distance: i32, limit: i32| {
-            ((distance as f64 * DETAIL_SCALE).round() as i32).min(limit / 4)
-        };
-        work.left = screen.left + edge(work.left - screen.left, screen.right - screen.left);
-        work.right = screen.right - edge(screen.right - work.right, screen.right - screen.left);
-        work.top = screen.top + edge(work.top - screen.top, screen.bottom - screen.top);
-        work.bottom = screen.bottom - edge(screen.bottom - work.bottom, screen.bottom - screen.top);
-        let mut layers: Vec<View> = vec![Border::new()
-            .width(width)
-            .height(height)
-            .background(DESKTOP_BLUE)
-            .into()];
-        // Keep the taskbar on its real edge, enlarged with its icons for readability.
-        let taskbar = if work.bottom < screen.bottom {
-            RECT {
-                left: screen.left,
-                top: work.bottom,
-                right: screen.right,
-                bottom: screen.bottom,
-            }
-        } else if work.top > screen.top {
-            RECT {
-                left: screen.left,
-                top: screen.top,
-                right: screen.right,
-                bottom: work.top,
-            }
-        } else if work.left > screen.left {
-            RECT {
-                left: screen.left,
-                top: screen.top,
-                right: work.left,
-                bottom: screen.bottom,
-            }
-        } else if work.right < screen.right {
-            RECT {
-                left: work.right,
-                top: screen.top,
-                right: screen.right,
-                bottom: screen.bottom,
-            }
-        } else {
-            RECT {
-                left: screen.left,
-                top: screen.bottom - 2,
-                right: screen.right,
-                bottom: screen.bottom,
-            }
-        };
-        let taskbar_height = (taskbar.bottom - taskbar.top) as f64;
-        let dpi_scale = self.metrics.dpi as f64 / 96.;
+        const DETAIL_SCALE: f32 = 2.25;
+        let dpi_scale = self.metrics.dpi as f32 / 96.0;
         let detail_scale = dpi_scale * DETAIL_SCALE;
-        let icons = StackPanel::new()
-            .orientation(Orientation::Horizontal)
-            .keyed_children(self.images.iter().map(|(id, data)| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 10.0;
+            ui.label(
+                egui::RichText::new(crate::i18n::text("desktop-appearance"))
+                    .size(18.0)
+                    .strong(),
+            );
+            let (canvas, _) =
+                ui.allocate_exact_size(egui::vec2(draw_w, draw_h), egui::Sense::hover());
+            let painter = ui.painter().with_clip_rect(canvas);
+            painter.rect_filled(canvas, egui::CornerRadius::same(8), DESKTOP_BLUE);
+            let tb_rect = egui::Rect::from_min_max(
+                egui::pos2(
+                    canvas.left() + (layout.taskbar.left - layout.screen.left) as f32 * scale,
+                    canvas.top() + (layout.taskbar.top - layout.screen.top) as f32 * scale,
+                ),
+                egui::pos2(
+                    canvas.left() + (layout.taskbar.right - layout.screen.left) as f32 * scale,
+                    canvas.top() + (layout.taskbar.bottom - layout.screen.top) as f32 * scale,
+                ),
+            );
+            let (bar_bg, fg) = if dark {
                 (
-                    *id as u64,
-                    Border::new()
-                        .width(32. * detail_scale)
-                        .height(taskbar_height)
-                        .content(
-                            Image::new()
-                                .source_data(data.clone())
-                                .width(self.metrics.size as f64 * DETAIL_SCALE)
-                                .height(self.metrics.size as f64 * DETAIL_SCALE)
-                                .stretch(Stretch::Uniform),
-                        ),
+                    egui::Color32::from_rgb(32, 32, 32),
+                    egui::Color32::from_rgb(240, 240, 240),
                 )
-            }));
-        layers.push(
-            Border::new()
-                .canvas_left((taskbar.left - screen.left) as f64)
-                .canvas_top((taskbar.top - screen.top) as f64)
-                .width((taskbar.right - taskbar.left) as f64)
-                .height(taskbar_height)
-                .background(if dark {
-                    Color::rgb(32, 32, 32)
-                } else {
-                    Color::rgb(243, 243, 243)
-                })
-                .content(
-                    Grid::new().children((
-                        FontIcon::new()
-                            .glyph("\u{E782}")
-                            .width(24. * detail_scale)
-                            .height(24. * detail_scale)
-                            .horizontal_alignment(HorizontalAlignment::Center)
-                            .vertical_alignment(VerticalAlignment::Center),
-                        Border::new()
-                            .horizontal_alignment(HorizontalAlignment::Right)
-                            .margin(Thickness::new(0., 0., 100. * detail_scale, 0.))
-                            .content(icons),
-                        TextBlock::new()
-                            .text("12:00")
-                            .font_size(12. * detail_scale)
-                            .foreground(if dark {
-                                Color::rgb(240, 240, 240)
-                            } else {
-                                Color::rgb(25, 25, 25)
-                            })
-                            .horizontal_alignment(HorizontalAlignment::Right)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .margin(Thickness::new(0., 0., 24. * detail_scale, 0.)),
-                    )),
-                ),
-        );
-        for status in [false, true] {
-            let feature = if status {
-                "feature.showDesktopStatusOverlay"
             } else {
-                "feature.showDesktopSwitchOverlay"
-            };
-            if !settings.bool(feature) {
-                continue;
-            }
-            let mut appearance = super::overlay::Appearance::new(settings, status);
-            appearance.width = (appearance.width as f64 * DETAIL_SCALE).round() as i32;
-            appearance.height = (appearance.height as f64 * DETAIL_SCALE).round() as i32;
-            appearance.radius = (appearance.radius as f64 * DETAIL_SCALE).round() as i32;
-            appearance.font_size *= DETAIL_SCALE;
-            let bounds = appearance.bounds(work, self.metrics.dpi);
-            // Render at 2x the miniature resolution for crisp text, using the real painter.
-            let raster_scale = (1200. / width).min(1.);
-            let w = (((bounds.right - bounds.left) as f64 * raster_scale).round() as i32).max(1);
-            let h = (((bounds.bottom - bounds.top) as f64 * raster_scale).round() as i32).max(1);
-            let pixels = super::overlay::preview_pixels(
-                &appearance,
-                self.desktop_name(),
-                w,
-                h,
-                dpi_scale * raster_scale,
-            );
-            layers.push(
-                Image::new()
-                    .source_data(EncodedImage::new(bitmap_rect(w, h, &pixels)))
-                    .stretch(Stretch::Fill)
-                    .canvas_left((bounds.left - screen.left) as f64)
-                    .canvas_top((bounds.top - screen.top) as f64)
-                    .width((bounds.right - bounds.left) as f64)
-                    .height((bounds.bottom - bounds.top) as f64)
-                    .into(),
-            );
-        }
-        StackPanel::new().spacing(14.).children((
-            TextBlock::new()
-                .text(crate::i18n::text("desktop-appearance"))
-                .font_size(20.)
-                .font_weight(FontWeight::SEMI_BOLD),
-            Border::new()
-                .corner_radius(8.)
-                .border_thickness(1.)
-                .border_brush(ThemeBrush::CardStroke)
-                .content(
-                    Viewbox::new()
-                        .max_height(300.)
-                        .stretch(Stretch::Uniform)
-                        .slots([SlotView::new(
-                            ViewboxSlot::Child,
-                            Canvas::new().width(width).height(height).keyed_children(
-                                layers.into_iter().enumerate().map(|(i, v)| (i as u64, v)),
-                            ),
-                        )]),
-                ),
-            TextBlock::new()
-                .text(
-                    self.snapshot
-                        .as_ref()
-                        .map(|snapshot| {
-                            crate::i18n::format(
-                                "desktop-preview-summary",
-                                &[
-                                    ("number", (snapshot.current + 1).into()),
-                                    ("total", (snapshot.desktops.len()).into()),
-                                ],
-                            )
-                        })
-                        .unwrap_or_else(|| crate::i18n::text("desktop-preview").into()),
+                (
+                    egui::Color32::from_rgb(243, 243, 243),
+                    egui::Color32::from_rgb(25, 25, 25),
                 )
-                .font_size(12.)
-                .opacity(0.7),
-        ))
+            };
+            painter.rect_filled(tb_rect, egui::CornerRadius::ZERO, bar_bg);
+            // Simple centered Windows-style 4-pane emblem in the miniature taskbar.
+            let win_size = (12.0 * detail_scale * scale).max(4.0);
+            let win_center = tb_rect.center();
+            let gap = (win_size * 0.12).max(1.0);
+            let half = (win_size - gap) * 0.5;
+            let accent = egui::Color32::from_rgb(0, 120, 212);
+            for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let c = egui::pos2(
+                    win_center.x + dx * (half + gap) * 0.5,
+                    win_center.y + dy * (half + gap) * 0.5,
+                );
+                painter.rect_filled(
+                    egui::Rect::from_center_size(c, egui::vec2(half, half)),
+                    egui::CornerRadius::ZERO,
+                    accent,
+                );
+            }
+            let clock_margin = 24.0 * detail_scale * scale;
+            painter.text(
+                egui::pos2(tb_rect.right() - clock_margin, tb_rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                "12:00",
+                egui::FontId::proportional((12.0 * detail_scale * scale).max(7.0)),
+                fg,
+            );
+            let cell_w = 32.0 * detail_scale * scale;
+            let icon_px = self.metrics.size as f32 * DETAIL_SCALE * scale;
+            let right_edge = tb_rect.right() - 100.0 * detail_scale * scale;
+            let count = self.icon_textures.len();
+            for (i, (_, tex)) in self.icon_textures.iter().enumerate() {
+                let cx = right_edge - (count - i) as f32 * cell_w + cell_w * 0.5;
+                let rect = egui::Rect::from_center_size(
+                    egui::pos2(cx, tb_rect.center().y),
+                    egui::vec2(icon_px, icon_px),
+                );
+                painter.image(
+                    tex.id(),
+                    rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+            }
+            for layer in &mut self.overlay_cache {
+                let texture = layer.texture.get_or_insert_with(|| {
+                    ui.ctx().load_texture(
+                        "overlay_preview_layer",
+                        layer.image.clone(),
+                        egui::TextureOptions::LINEAR,
+                    )
+                });
+                let rect = egui::Rect::from_min_max(
+                    egui::pos2(
+                        canvas.left() + layer.rect_norm.left() * canvas.width(),
+                        canvas.top() + layer.rect_norm.top() * canvas.height(),
+                    ),
+                    egui::pos2(
+                        canvas.left() + layer.rect_norm.right() * canvas.width(),
+                        canvas.top() + layer.rect_norm.bottom() * canvas.height(),
+                    ),
+                );
+                painter.image(
+                    texture.id(),
+                    rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+            }
+            painter.rect_stroke(
+                canvas,
+                egui::CornerRadius::same(8),
+                egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+                egui::StrokeKind::Inside,
+            );
+            let caption = self
+                .snapshot
+                .as_ref()
+                .map(|snapshot| {
+                    crate::i18n::format(
+                        "desktop-preview-summary",
+                        &[
+                            ("number", (snapshot.current + 1).into()),
+                            ("total", (snapshot.desktops.len()).into()),
+                        ],
+                    )
+                })
+                .unwrap_or_else(|| crate::i18n::text("desktop-preview").into());
+            ui.label(egui::RichText::new(caption).size(12.0).weak());
+        });
     }
 }
 
-/// BMP V5 keeps alpha when decoded by WinUI/WIC. HICON is premultiplied;
-/// WIC's encoded BGRA input is straight alpha, so undo premultiplication here.
-fn bitmap(size: i32, pixels: &[u32]) -> Vec<u8> {
-    bitmap_rect(size, size, pixels)
-}
-pub(super) fn bitmap_rect(width: i32, height: i32, pixels: &[u32]) -> Vec<u8> {
-    let mut bytes = vec![0u8; 138];
-    bytes[..2].copy_from_slice(b"BM");
-    let mut field =
-        |offset: usize, value: u32| bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-    field(2, 138 + pixels.len() as u32 * 4);
-    field(10, 138);
-    field(14, 124);
-    field(18, width as u32);
-    field(22, (-height) as u32);
-    field(26, 1 | (32 << 16));
-    field(30, 3);
-    field(34, pixels.len() as u32 * 4);
-    field(54, 0x00ff0000);
-    field(58, 0x0000ff00);
-    field(62, 0x000000ff);
-    field(66, 0xff000000);
-    field(70, 0x73524742); // LCS_sRGB
-    field(122, 4); // LCS_GM_IMAGES
-    for pixel in pixels {
-        let alpha = pixel >> 24;
-        for shift in [0, 8, 16] {
-            bytes.push(
-                ((((pixel >> shift) & 255) * 255 + alpha / 2)
-                    .checked_div(alpha)
-                    .unwrap_or(0))
-                .min(255) as u8,
-            );
+fn monitor_layout() -> MonitorLayout {
+    let (screen, mut work) = unsafe {
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of_val(&info) as u32;
+        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        if GetMonitorInfoW(monitor, &mut info) != 0 {
+            (info.rcMonitor, info.rcWork)
+        } else {
+            (
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1080,
+                },
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1032,
+                },
+            )
         }
-        bytes.push(alpha as u8);
+    };
+    const DETAIL_SCALE: f64 = 2.25;
+    let edge = |distance: i32, limit: i32| {
+        ((distance as f64 * DETAIL_SCALE).round() as i32).min(limit / 4)
+    };
+    work.left = screen.left + edge(work.left - screen.left, screen.right - screen.left);
+    work.right = screen.right - edge(screen.right - work.right, screen.right - screen.left);
+    work.top = screen.top + edge(work.top - screen.top, screen.bottom - screen.top);
+    work.bottom = screen.bottom - edge(screen.bottom - work.bottom, screen.bottom - screen.top);
+    let taskbar = if work.bottom < screen.bottom {
+        RECT {
+            left: screen.left,
+            top: work.bottom,
+            right: screen.right,
+            bottom: screen.bottom,
+        }
+    } else if work.top > screen.top {
+        RECT {
+            left: screen.left,
+            top: screen.top,
+            right: screen.right,
+            bottom: work.top,
+        }
+    } else if work.left > screen.left {
+        RECT {
+            left: screen.left,
+            top: screen.top,
+            right: work.left,
+            bottom: screen.bottom,
+        }
+    } else if work.right < screen.right {
+        RECT {
+            left: work.right,
+            top: screen.top,
+            right: screen.right,
+            bottom: screen.bottom,
+        }
+    } else {
+        RECT {
+            left: screen.left,
+            top: screen.bottom - 2,
+            right: screen.right,
+            bottom: screen.bottom,
+        }
+    };
+    MonitorLayout {
+        screen,
+        work,
+        taskbar,
     }
-    bytes
+}
+
+/// Convert premultiplied BGRA u32 pixels to an `egui::ColorImage`.
+pub(super) fn color_image(width: i32, height: i32, pixels: &[u32]) -> egui::ColorImage {
+    let mut rgba = Vec::with_capacity(pixels.len() * 4);
+    for &p in pixels {
+        rgba.push(((p >> 16) & 0xff) as u8);
+        rgba.push(((p >> 8) & 0xff) as u8);
+        rgba.push((p & 0xff) as u8);
+        rgba.push(((p >> 24) & 0xff) as u8);
+    }
+    egui::ColorImage::from_rgba_premultiplied([width as usize, height as usize], &rgba)
 }
 
 struct Observer {
@@ -587,10 +660,23 @@ mod tests {
     }
     #[test]
     fn preview_encoding_preserves_alpha_and_color() {
-        let bytes = bitmap(2, &[0, 0x80402010, 0xffffffff, 0xff000000]);
-        assert_eq!(&bytes[..2], b"BM");
-        assert_eq!(&bytes[138..142], &[0, 0, 0, 0]);
-        assert_eq!(&bytes[142..146], &[32, 64, 128, 128]);
-        assert_eq!(&bytes[146..150], &[255, 255, 255, 255]);
+        let image = color_image(2, 2, &[0, 0x80402010, 0xffffffff, 0xff000000]);
+        assert_eq!(image.size, [2, 2]);
+        assert_eq!(
+            image.pixels[0],
+            egui::Color32::from_rgba_premultiplied(0, 0, 0, 0)
+        );
+        assert_eq!(
+            image.pixels[1],
+            egui::Color32::from_rgba_premultiplied(64, 32, 16, 128)
+        );
+        assert_eq!(
+            image.pixels[2],
+            egui::Color32::from_rgba_premultiplied(255, 255, 255, 255)
+        );
+        assert_eq!(
+            image.pixels[3],
+            egui::Color32::from_rgba_premultiplied(0, 0, 0, 255)
+        );
     }
 }

@@ -14,7 +14,7 @@ Push-Location (Join-Path $PSScriptRoot '..')
 try {
     & rustup target add $target
     if ($LASTEXITCODE -ne 0) { throw 'Could not install Rust target' }
-    $arguments=@('build','--locked','--target',$target)
+    $arguments=@('build','--target',$target)
     if ($Release) { $arguments+='--release' }
     & cargo @arguments
     if ($LASTEXITCODE -ne 0) { throw 'Cargo build failed' }

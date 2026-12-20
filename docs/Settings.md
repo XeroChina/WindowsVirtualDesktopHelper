@@ -4,7 +4,7 @@ Back to [Home](https://github.com/dankrusi/WindowsVirtualDesktopHelper)
 
 ## Settings Documentation
 
-(Rust / WinUI 3 version)
+(Rust / egui version)
 
 ### Size presets and overlay appearance
 
@@ -64,7 +64,7 @@ The same `general.language` setting and launch override select custom locales, f
 
 ### Configuration editor
 
-Advanced → Configuration editor → Open editor opens a separate, resizable WinUI window. Its multiline draft is independent of the live settings. Use **Save** or **Ctrl+S** to validate and apply the complete edit. Errors leave the draft and previous settings intact; closing an unsaved document offers Save, Discard or Keep editing. Repeatedly choosing Open editor activates the existing window.
+Advanced → Configuration editor → Open editor opens a separate, resizable editor window. Its multiline draft is independent of the live settings. Use **Save** or **Ctrl+S** to validate and apply the complete edit. Errors leave the draft and previous settings intact; closing an unsaved document offers Save, Discard or Keep editing. Repeatedly choosing Open editor activates the existing window.
 
 Saving does not replace the textbox contents, preserving its native selection and undo history. The editor shows file values and defaults, excluding command-line overrides. Changes made through other Settings controls while the editor is open are retained; conflicting changes to the same key are reported rather than silently overwritten.
 

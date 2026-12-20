@@ -10,10 +10,6 @@ NestedInstallerFiles:
 UpgradeBehavior: uninstallPrevious
 Commands:
   - WindowsVirtualDesktopHelper
-Dependencies:
-  PackageDependencies:
-    - PackageIdentifier: Microsoft.WindowsAppRuntime.2
-      MinimumVersion: 2.4.0
 Installers:
   - Architecture: x64
     InstallerUrl: {x64-url}

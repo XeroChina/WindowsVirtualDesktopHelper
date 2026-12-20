@@ -1,343 +1,384 @@
-//! A dedicated WinUI window with a local draft and explicit, validated saves.
+//! A dedicated egui viewport window with a local draft and explicit, validated saves.
 mod document;
-mod native;
-#[cfg(test)]
-mod tests;
 
 use crate::settings::Settings;
 use document::Document;
-use std::{
-    cell::{Cell, RefCell},
-    rc::Rc,
-};
-use windows_reactor::*;
-use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
+use eframe::egui;
+use windows_sys::Win32::Foundation::HWND;
 
 const TITLE: &str = "configuration-virtual-desktop-helper";
 
-struct SessionState {
-    latest: RefCell<Settings>,
-    opened: Cell<bool>,
-    hwnd: Cell<HWND>,
-    refresh: RefCell<Option<LocalSender<Message>>>,
-}
-#[derive(Clone)]
-pub(super) struct Session(Rc<SessionState>);
-impl PartialEq for Session {
-    fn eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
-    }
-}
-impl Session {
-    pub fn new(settings: &Settings) -> Self {
-        Self(Rc::new(SessionState {
-            latest: RefCell::new(settings.clone()),
-            opened: Cell::new(false),
-            hwnd: Cell::new(std::ptr::null_mut()),
-            refresh: RefCell::new(None),
-        }))
-    }
-    pub fn update(&self, settings: &Settings) {
-        *self.0.latest.borrow_mut() = settings.clone();
-        if let Some(sender) = self.0.refresh.borrow().as_ref() {
-            sender.send(Message::Appearance);
-        }
-    }
-    pub fn begin_open(&self) -> bool {
-        if self.0.opened.replace(true) {
-            let hwnd = self.0.hwnd.get();
-            if !hwnd.is_null() {
-                unsafe {
-                    ShowWindow(hwnd, SW_RESTORE);
-                    SetForegroundWindow(hwnd);
-                }
-            }
-            false
-        } else {
-            true
-        }
-    }
-    pub fn closed(&self) {
-        self.0.opened.set(false);
-        self.0.hwnd.set(std::ptr::null_mut());
-        self.0.refresh.borrow_mut().take();
-    }
-}
-#[derive(Clone, PartialEq)]
-pub(super) struct Input {
-    pub session: Session,
-    pub parent: usize,
-    pub saved: Callback<Settings>,
-}
-pub(super) enum Message {
-    Ready,
-    Edit(String),
-    Save,
-    Close,
-    Confirm(ContentDialogResult),
-    Appearance,
-}
-pub(super) struct Editor {
-    input: Input,
-    document: Document,
-    ready: bool,
+pub(super) struct EditorWindow {
+    open: bool,
+    document: Option<Document>,
     error: String,
     confirm_close: bool,
     just_saved: bool,
-    textbox: ElementRef<TextBox>,
-    native: Option<native::WindowHook>,
+    focus_requested: bool,
+    caption_theme: String,
+    caption_locale: String,
+    caption_os_dark: bool,
 }
-impl Component for Editor {
-    type Input = Input;
-    type Message = Message;
-    fn create(input: &Input, context: &ComponentContext<Self>) -> Self {
-        *input.session.0.refresh.borrow_mut() = Some(context.sender());
-        Self::new(input)
-    }
-    fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
-        match message {
-            Message::Ready => {
-                let hwnd = super::settings_process::window_for_role(2);
-                match native::WindowHook::install(hwnd, context.sender()) {
-                    Ok(hook) => {
-                        self.native = Some(hook);
-                        self.input.session.0.hwnd.set(hwnd);
-                        self.ready = true;
-                        let _ = self.textbox.request_focus();
-                    }
-                    Err(error) => self.error = error,
-                }
-                self.caption();
-            }
-            Message::Edit(text) if self.ready => {
-                self.edit(text);
-            }
-            Message::Save if !self.confirm_close => {
-                self.save();
-            }
-            Message::Close => {
-                if self.document.dirty() {
-                    self.confirm_close = true;
-                } else {
-                    self.close(context);
-                }
-            }
-            Message::Confirm(result) => {
-                self.confirm_close = false;
-                match result {
-                    ContentDialogResult::Primary => {
-                        if self.save() {
-                            self.close(context);
-                        }
-                    }
-                    ContentDialogResult::Secondary => self.close(context),
-                    _ => {
-                        let _ = self.textbox.request_focus();
-                    }
-                }
-            }
-            Message::Appearance => self.caption(),
-            _ => {}
-        }
-    }
-    fn view(&self, _: &Input, context: &mut ViewContext<Self>) -> View {
-        let settings = self.input.session.0.latest.borrow();
-        context.window_title(crate::i18n::text(TITLE));
-        context.window_visuals(
-            WindowVisuals::new()
-                .client_size(960., 720.)
-                .constraints(WindowConstraints {
-                    min_width: Some(640.),
-                    min_height: Some(480.),
-                    ..Default::default()
-                })
-                .backdrop(WindowBackdrop::Mica)
-                .theme(match settings.get("general.theme") {
-                    "light" => WindowTheme::Light,
-                    "dark" => WindowTheme::Dark,
-                    _ => WindowTheme::System,
-                }),
-        );
-        context.on_color_scheme(context.callback(|_: ColorScheme| Message::Appearance));
-        context.on_window_size(context.callback(|_: WindowSize| Message::Appearance));
-        let sender = context.sender();
-        context.use_effect("mount-editor", (), move || {
-            sender.send(Message::Ready);
-            None
-        });
-        let mut textbox = draft_textbox(&self.document, self.ready)
-            .element_ref(&self.textbox)
-            .horizontal_alignment(HorizontalAlignment::Stretch)
-            .vertical_alignment(VerticalAlignment::Stretch)
-            .automation_name(crate::i18n::text("configuration-text"))
-            .grid_row(2);
-        if self.ready {
-            textbox = textbox.on_text_changed(context.callback(Message::Edit));
-        }
-        Grid::new().children((
-            Grid::new()
-                .margin(24.)
-                .row_spacing(16.)
-                .rows([
-                    GridLength::Auto,
-                    GridLength::Auto,
-                    GridLength::STAR,
-                    GridLength::Auto,
-                ])
-                .children((
-                    Grid::new()
-                        .columns([GridLength::Pixel(32.), GridLength::STAR])
-                        .column_spacing(16.)
-                        .children((
-                            FontIcon::new()
-                                .glyph("\u{E943}")
-                                .vertical_alignment(VerticalAlignment::Center),
-                            StackPanel::new().grid_column(1).spacing(6.).children((
-                                TextBlock::new()
-                                    .text(crate::i18n::text("configuration-editor"))
-                                    .text_wrapping(TextWrapping::Wrap)
-                                    .font_size(24.)
-                                    .font_weight(FontWeight::SEMI_BOLD),
-                                TextBlock::new()
-                                    .text(settings.path.to_string_lossy())
-                                    .font_size(12.)
-                                    .opacity(0.7)
-                                    .text_wrapping(TextWrapping::Wrap),
-                            )),
-                        )),
-                    InfoBar::new()
-                        .grid_row(1)
-                        .is_open(!self.error.is_empty())
-                        .is_closable(false)
-                        .severity(InfoBarSeverity::Error)
-                        .title(crate::i18n::text("configuration-wasn-t-saved"))
-                        .message(&self.error),
-                    textbox,
-                    Grid::new()
-                        .grid_row(3)
-                        .columns([GridLength::STAR, GridLength::Auto])
-                        .column_spacing(16.)
-                        .children((
-                            TextBlock::new()
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .opacity(0.7)
-                                .text_wrapping(TextWrapping::Wrap)
-                                .text(if self.document.dirty() {
-                                    crate::i18n::text("unsaved-changes")
-                                } else if self.just_saved {
-                                    crate::i18n::text("saved")
-                                } else {
-                                    ""
-                                }),
-                            StackPanel::new()
-                                .grid_column(1)
-                                .orientation(Orientation::Horizontal)
-                                .spacing(12.)
-                                .children((
-                                    Button::new()
-                                        .on_click(context.callback(|()| Message::Close))
-                                        .content(crate::i18n::text("close")),
-                                    Button::new()
-                                        .style(ButtonStyle::Accent)
-                                        .min_width(112.)
-                                        .is_enabled(self.ready && self.document.dirty())
-                                        .automation_name(crate::i18n::text(
-                                            "save-configuration-control-s",
-                                        ))
-                                        .on_click(context.callback(|()| Message::Save))
-                                        .content(crate::i18n::text("save-ctrl-s")),
-                                )),
-                        )),
-                )),
-            ContentDialog::new()
-                .is_open(self.confirm_close)
-                .title(crate::i18n::text("save-your-changes"))
-                .primary_button_text(crate::i18n::text("save"))
-                .secondary_button_text(crate::i18n::text("discard"))
-                .close_button_text(crate::i18n::text("keep-editing"))
-                .on_closed(context.callback(Message::Confirm))
-                .content(
-                    TextBlock::new()
-                        .text(crate::i18n::text(
-                            "you-have-unsaved-changes-to-the-configuration",
-                        ))
-                        .text_wrapping(TextWrapping::Wrap),
-                ),
-        ))
-    }
-}
-impl Editor {
-    fn new(input: &Input) -> Self {
+
+impl EditorWindow {
+    pub fn new() -> Self {
         Self {
-            input: input.clone(),
-            document: Document::new(&input.session.0.latest.borrow()),
-            ready: false,
+            open: false,
+            document: None,
             error: String::new(),
             confirm_close: false,
             just_saved: false,
-            textbox: ElementRef::new(),
-            native: None,
+            focus_requested: false,
+            caption_theme: String::new(),
+            caption_locale: String::new(),
+            caption_os_dark: false,
         }
     }
-    fn edit(&mut self, text: String) {
-        self.document.edit(text);
-        self.just_saved = false;
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+    pub fn is_dirty(&self) -> bool {
+        self.document.as_ref().is_some_and(Document::dirty)
+    }
+    pub fn open(&mut self, settings: &Settings) {
+        if self.open {
+            self.focus_requested = true;
+            return;
+        }
+        self.document = Some(Document::new(settings));
         self.error.clear();
+        self.confirm_close = false;
+        self.just_saved = false;
+        self.open = true;
+        self.focus_requested = true;
+        self.caption_theme.clear();
+        self.caption_locale.clear();
     }
-    fn caption(&self) {
-        super::settings_process::update_caption_for(2, &self.input.session.0.latest.borrow());
+    pub fn request_close(&mut self) {
+        if !self.open {
+            return;
+        }
+        if self.is_dirty() {
+            self.confirm_close = true;
+            self.focus_requested = true;
+        } else {
+            self.close();
+        }
     }
-    fn save(&mut self) -> bool {
-        if !self.ready {
-            return false;
+    fn close(&mut self) {
+        self.open = false;
+        self.document = None;
+        self.error.clear();
+        self.confirm_close = false;
+        self.just_saved = false;
+        self.focus_requested = false;
+    }
+    fn save(&mut self, latest: &Settings, parent: HWND) -> Option<Settings> {
+        let document = self.document.as_mut()?;
+        if !document.dirty() {
+            return None;
         }
-        if !self.document.dirty() {
-            return true;
-        }
-        let result = self
-            .document
-            .candidate(&self.input.session.0.latest.borrow())
-            .and_then(|candidate| {
-                super::settings_process::publish(&candidate, self.input.parent as HWND)?;
-                Ok(candidate)
-            });
+        let result = document.candidate(latest).and_then(|candidate| {
+            super::settings_process::publish(&candidate, parent)?;
+            Ok(candidate)
+        });
         match result {
             Ok(candidate) => {
-                self.document.saved(&candidate);
-                self.input.session.update(&candidate);
-                let _ = self.input.saved.call(candidate);
+                document.saved(&candidate);
                 self.error.clear();
                 self.just_saved = true;
-                self.caption();
-                true
+                self.caption_theme.clear();
+                self.caption_locale.clear();
+                Some(candidate)
             }
             Err(error) => {
                 self.error = error;
-                false
+                None
             }
         }
     }
-    fn close(&self, context: &ComponentContext<Self>) {
-        if let Some(native) = &self.native {
-            native.allow_close();
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        latest: &Settings,
+        parent: HWND,
+    ) -> Option<Settings> {
+        if !self.open {
+            return None;
         }
-        let _ = context.window().request_close();
-    }
-}
-impl Drop for Editor {
-    fn drop(&mut self) {
-        self.input.session.closed();
+        let mut saved = None;
+        let title = crate::i18n::text(TITLE).to_string();
+        let builder = egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_inner_size([960.0, 720.0])
+            .with_min_inner_size([640.0, 480.0]);
+        let viewport_id = egui::ViewportId::from_hash_of("wvdh_config_editor");
+        ctx.show_viewport_immediate(viewport_id, builder, |vctx, _class| {
+            let dark = super::settings::effective_dark(latest);
+            let os_dark = crate::platform::registry::apps_dark();
+            let theme = latest.get("general.theme");
+            let locale = crate::i18n::locale();
+            super::settings::apply_theme(vctx, dark);
+            if self.caption_theme != theme
+                || self.caption_locale != locale
+                || self.caption_os_dark != os_dark
+            {
+                super::settings_process::update_caption_for(2, latest);
+                self.caption_theme = theme.to_string();
+                self.caption_locale = locale.to_string();
+                self.caption_os_dark = os_dark;
+            }
+            if self.focus_requested {
+                vctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                vctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                self.focus_requested = false;
+            }
+            let save_shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
+            if !self.confirm_close && vctx.input_mut(|i| i.consume_shortcut(&save_shortcut)) {
+                if let Some(candidate) = self.save(latest, parent) {
+                    saved = Some(candidate);
+                }
+            }
+            if vctx.input(|i| i.viewport().close_requested()) {
+                if self.is_dirty() {
+                    vctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.confirm_close = true;
+                } else {
+                    self.close();
+                    return;
+                }
+            }
+            let bg = vctx.style().visuals.panel_fill;
+            egui::TopBottomPanel::top("editor_header")
+                .frame(
+                    egui::Frame::NONE
+                        .fill(bg)
+                        .inner_margin(egui::Margin::symmetric(24, 16)),
+                )
+                .show(vctx, |ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.label(
+                            egui::RichText::new(crate::i18n::text("configuration-editor"))
+                                .size(22.0)
+                                .strong(),
+                        );
+                        ui.label(
+                            egui::RichText::new(latest.path.to_string_lossy().as_ref())
+                                .size(12.0)
+                                .weak(),
+                        );
+                        if !self.error.is_empty() {
+                            ui.add_space(8.0);
+                            super::settings::error_banner(
+                                ui,
+                                crate::i18n::text("configuration-wasn-t-saved"),
+                                &self.error,
+                                false,
+                            );
+                        }
+                    });
+                });
+            let dirty = self.is_dirty();
+            let mut want_close = false;
+            let mut want_save = false;
+            egui::TopBottomPanel::bottom("editor_footer")
+                .frame(
+                    egui::Frame::NONE
+                        .fill(bg)
+                        .inner_margin(egui::Margin::symmetric(24, 16)),
+                )
+                .show(vctx, |ui| {
+                    ui.horizontal(|ui| {
+                        let status = if dirty {
+                            crate::i18n::text("unsaved-changes")
+                        } else if self.just_saved {
+                            crate::i18n::text("saved")
+                        } else {
+                            ""
+                        };
+                        if !status.is_empty() {
+                            ui.label(egui::RichText::new(status).size(12.5).weak());
+                        }
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                let accent = ui.visuals().selection.bg_fill;
+                                let save_btn = egui::Button::new(
+                                    egui::RichText::new(crate::i18n::text("save-ctrl-s"))
+                                        .color(if dirty {
+                                            egui::Color32::WHITE
+                                        } else {
+                                            ui.visuals().weak_text_color()
+                                        }),
+                                )
+                                .fill(if dirty {
+                                    accent
+                                } else {
+                                    ui.visuals().widgets.inactive.weak_bg_fill
+                                })
+                                .min_size(egui::vec2(116.0, 30.0));
+                                if ui.add_enabled(dirty, save_btn).clicked() {
+                                    want_save = true;
+                                }
+                                let close_btn = egui::Button::new(crate::i18n::text("close"))
+                                    .min_size(egui::vec2(84.0, 30.0));
+                                if ui.add(close_btn).clicked() {
+                                    want_close = true;
+                                }
+                            },
+                        );
+                    });
+                });
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::NONE
+                        .fill(bg)
+                        .inner_margin(egui::Margin::symmetric(24, 0)),
+                )
+                .show(vctx, |ui| {
+                    if let Some(document) = self.document.as_mut() {
+                        let edit_bg = if dark {
+                            egui::Color32::from_rgb(30, 30, 30)
+                        } else {
+                            egui::Color32::from_rgb(255, 255, 255)
+                        };
+                        let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+                        egui::Frame::NONE
+                            .fill(edit_bg)
+                            .stroke(stroke)
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::same(8))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::both().auto_shrink([false, false]).show(
+                                    ui,
+                                    |ui| {
+                                        let response = ui.add_sized(
+                                            ui.available_size(),
+                                            egui::TextEdit::multiline(&mut document.text)
+                                                .code_editor()
+                                                .frame(false)
+                                                .desired_width(f32::INFINITY),
+                                        );
+                                        if response.changed() {
+                                            self.just_saved = false;
+                                            self.error.clear();
+                                        }
+                                    },
+                                );
+                            });
+                    }
+                });
+            if want_save && !self.confirm_close {
+                if let Some(candidate) = self.save(latest, parent) {
+                    saved = Some(candidate);
+                }
+            }
+            if want_close {
+                self.request_close();
+            }
+            if self.confirm_close {
+                let mut action: Option<u8> = None;
+                egui::Window::new(crate::i18n::text("save-your-changes"))
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .show(vctx, |ui| {
+                        ui.label(crate::i18n::text(
+                            "you-have-unsaved-changes-to-the-configuration",
+                        ));
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if ui.button(crate::i18n::text("save")).clicked() {
+                                action = Some(1);
+                            }
+                            if ui.button(crate::i18n::text("discard")).clicked() {
+                                action = Some(2);
+                            }
+                            if ui.button(crate::i18n::text("keep-editing")).clicked() {
+                                action = Some(3);
+                            }
+                        });
+                    });
+                match action {
+                    Some(1) => {
+                        self.confirm_close = false;
+                        if let Some(candidate) = self.save(latest, parent) {
+                            saved = Some(candidate);
+                            self.close();
+                        }
+                    }
+                    Some(2) => self.close(),
+                    Some(3) => self.confirm_close = false,
+                    _ => {}
+                }
+            }
+            if !self.open {
+                vctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        });
+        saved
     }
 }
 
-fn draft_textbox(document: &Document, ready: bool) -> TextBox {
-    // Reactor observes native text edits before reconciling. The desired Text
-    // must match that exact value; a fixed initial value rolls each edit back,
-    // and normalizing newlines here forces SetText and resets selection/undo.
-    // Delay initial population until AcceptsReturn has been mounted.
-    TextBox::new()
-        .text(if ready { &document.text } else { "" })
-        .accepts_return(true)
-        .text_wrapping(TextWrapping::NoWrap)
-        .is_enabled(ready)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{collections::BTreeMap, fs};
+
+    #[test]
+    fn editor_validates_saves_and_protects_unsaved_drafts() {
+        let path = std::env::temp_dir().join(format!(
+            "wvdh-editor-{}-{}.config",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut settings = Settings {
+            config: BTreeMap::new(),
+            arguments: BTreeMap::new(),
+            path: path.clone(),
+        };
+        settings.set("theme.overlay.width", "480");
+        settings.save().unwrap();
+
+        let mut editor = EditorWindow::new();
+        assert!(!editor.is_open());
+        editor.open(&settings);
+        assert!(editor.is_open());
+        assert!(!editor.is_dirty());
+
+        // Closing a clean editor closes immediately.
+        editor.request_close();
+        assert!(!editor.is_open());
+
+        // Reopen and make an invalid edit.
+        editor.open(&settings);
+        editor.document.as_mut().unwrap().edit("invalid".into());
+        assert!(editor.is_dirty());
+        assert!(editor.save(&settings, std::ptr::null_mut()).is_none());
+        assert!(!editor.error.is_empty());
+
+        // Requesting close on a dirty draft asks for confirmation instead of closing.
+        editor.request_close();
+        assert!(editor.is_open());
+        assert!(editor.confirm_close);
+
+        // Correcting and saving writes to disk and clears dirty state.
+        let valid = "theme.overlay.width: \"600\"\ncustom.note: \"ok\"\n".to_string();
+        editor.document.as_mut().unwrap().edit(valid);
+        editor.error.clear();
+        editor.confirm_close = false;
+        let saved = editor.save(&settings, std::ptr::null_mut()).unwrap();
+        assert_eq!(saved.int("theme.overlay.width"), 600);
+        assert_eq!(saved.get("custom.note"), "ok");
+        assert!(!editor.is_dirty());
+        let file = crate::settings::parse(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(file["theme.overlay.width"], "600");
+        assert_eq!(file["custom.note"], "ok");
+
+        fs::remove_file(path).unwrap();
+    }
 }
