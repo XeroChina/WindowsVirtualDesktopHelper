@@ -31,6 +31,11 @@ Hotkey settings always define an action:
 - ``DesktopForward``
 - ``DesktopBackward``
 - ``PreviousDesktop``
+- ``MoveToDesktop1``
+- ``MoveToDesktop2``
+- ``MoveToDesktop3...``
+- ``MoveWindowForward`` (alias: ``MoveToDesktopForward``)
+- ``MoveWindowBackward`` (alias: ``MoveToDesktopBackward``)
 
 See [Actions Documentation](https://github.com/dankrusi/WindowsVirtualDesktopHelper/blob/main/docs/Actions.md)
 for more information on actions.
@@ -47,6 +52,15 @@ In Settings → Keyboard shortcuts, click the combination next to **Most recent 
 After moving from desktop 2 to desktop 5, each press alternates between 2 and 5. Switching normally to another desktop updates the pair. Nothing happens until another desktop has been visited during the current app session.
 
 The configuration file also supports other keys through `feature.useHotKeyToJumpToPreviousDesktop.hotkey`, or through a custom hotkey with the `PreviousDesktop` action. Opening Settings preserves such custom shortcuts; editing this feature's shortcut controls replaces them with a UI selection.
+
+### Move active window
+
+In Settings → Keyboard shortcuts → **Move active window**, you can enable shortcuts to send the active window to the previous desktop, next desktop, or directly to desktops 1–9:
+
+- `feature.useHotKeyToMoveWindowForward` (default `false`, hotkey `Ctrl + Shift + Right`)
+- `feature.useHotKeyToMoveWindowBackward` (default `false`, hotkey `Ctrl + Shift + Left`)
+- `feature.useHotKeyToMoveWindowToDesktopNumber` (default `false`, modifier `Ctrl + Shift`, `useDigits` `true`, `useNumpadDigits` `false`, `useFunctionKeys` `false`)
+- `feature.useHotKeyToMoveWindowToDesktopNumber.follow` (default `false`): stays on the current desktop by default; enable to switch to the target desktop after moving the window.
 
 ### Hotkeys
 

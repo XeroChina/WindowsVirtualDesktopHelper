@@ -473,6 +473,34 @@ impl SettingsApp {
             return self.settings.bool("feature.showDesktopNumberInIconTray")
                 || self.settings.bool("feature.showDesktopNameInIconTray");
         }
+        if key == "feature.showDesktopStatusOverlay.fadeOnHover" {
+            return self.settings.bool("feature.showDesktopStatusOverlay")
+                && self
+                    .settings
+                    .bool("feature.showDesktopStatusOverlay.clickThrough");
+        }
+        if key == "feature.showDesktopStatusOverlay.wheelScroll" {
+            return self.settings.bool("feature.showDesktopStatusOverlay")
+                && !self
+                    .settings
+                    .bool("feature.showDesktopStatusOverlay.clickThrough");
+        }
+        if key == "feature.showDesktopStatusOverlay.wheelInvert" {
+            return self.settings.bool("feature.showDesktopStatusOverlay")
+                && !self
+                    .settings
+                    .bool("feature.showDesktopStatusOverlay.clickThrough")
+                && self
+                    .settings
+                    .bool("feature.showDesktopStatusOverlay.wheelScroll");
+        }
+        if key == "feature.useHotKeyToMoveWindowToDesktopNumber.follow" {
+            return self
+                .settings
+                .bool("feature.useHotKeyToMoveWindowToDesktopNumber")
+                || self.settings.bool("feature.useHotKeyToMoveWindowForward")
+                || self.settings.bool("feature.useHotKeyToMoveWindowBackward");
+        }
         let parent = if key.starts_with("theme.overlay.") {
             Some("feature.showDesktopSwitchOverlay")
         } else if key.starts_with("theme.status.") {
@@ -487,6 +515,9 @@ impl SettingsApp {
                 "feature.useHotKeyToJumpToPreviousDesktop",
                 "feature.useHotKeyToSwitchDesktopForward",
                 "feature.useHotKeyToSwitchDesktopBackward",
+                "feature.useHotKeyToMoveWindowToDesktopNumber",
+                "feature.useHotKeyToMoveWindowForward",
+                "feature.useHotKeyToMoveWindowBackward",
             ]
             .into_iter()
             .find(|p| key.strip_prefix(p).is_some_and(|s| s.starts_with('.')))
@@ -1324,10 +1355,33 @@ impl SettingsApp {
                 if spec.status {
                     app.toggle(
                         ui,
+                        "feature.showDesktopStatusOverlay.clickThrough",
+                        Child,
+                        crate::i18n::text("click-through"),
+                        crate::i18n::text(
+                            "let-clicks-pass-through-the-label-turn-off-to-right-click-or-scroll",
+                        ),
+                    );
+                    app.toggle(
+                        ui,
                         "feature.showDesktopStatusOverlay.fadeOnHover",
                         Child,
                         crate::i18n::text("fade-out-on-hover"),
                         crate::i18n::text("hide-the-label-while-the-pointer-is-over-it"),
+                    );
+                    app.toggle(
+                        ui,
+                        "feature.showDesktopStatusOverlay.wheelScroll",
+                        Child,
+                        crate::i18n::text("scroll-wheel-switching"),
+                        crate::i18n::text("scroll-on-the-label-to-switch-desktops"),
+                    );
+                    app.toggle(
+                        ui,
+                        "feature.showDesktopStatusOverlay.wheelInvert",
+                        Child,
+                        crate::i18n::text("invert-scroll-wheel"),
+                        crate::i18n::text("reverse-the-scroll-wheel-direction"),
                     );
                 } else {
                     app.number(
@@ -1439,6 +1493,65 @@ impl SettingsApp {
                     crate::i18n::text("use-f1-f9-to-select-the-corresponding-desktop"),
                 );
             },
+        );
+        group_title(ui, crate::i18n::text("move-active-window"));
+        self.shortcut(
+            ui,
+            "feature.useHotKeyToMoveWindowForward",
+            "feature.useHotKeyToMoveWindowForward.hotkey",
+            crate::i18n::text("move-window-to-next-desktop"),
+            crate::i18n::text("send-the-active-window-one-desktop-to-the-right"),
+        );
+        self.shortcut(
+            ui,
+            "feature.useHotKeyToMoveWindowBackward",
+            "feature.useHotKeyToMoveWindowBackward.hotkey",
+            crate::i18n::text("move-window-to-previous-desktop"),
+            crate::i18n::text("send-the-active-window-one-desktop-to-the-left"),
+        );
+        self.toggle_group(
+            ui,
+            "feature.useHotKeyToMoveWindowToDesktopNumber",
+            crate::i18n::text("move-window-number-shortcuts"),
+            crate::i18n::text("send-the-active-window-directly-to-desktops-1-9"),
+            |app, ui| {
+                app.choice(
+                    ui,
+                    "feature.useHotKeyToMoveWindowToDesktopNumber.hotkey",
+                    Child,
+                    crate::i18n::text("modifier-keys"),
+                    crate::i18n::text("hold-these-keys-while-pressing-a-desktop-number"),
+                    &MODIFIERS,
+                );
+                app.toggle(
+                    ui,
+                    "feature.useHotKeyToMoveWindowToDesktopNumber.useDigits",
+                    Child,
+                    crate::i18n::text("number-row"),
+                    crate::i18n::text("use-the-1-9-keys-above-the-letters"),
+                );
+                app.toggle(
+                    ui,
+                    "feature.useHotKeyToMoveWindowToDesktopNumber.useNumpadDigits",
+                    Child,
+                    crate::i18n::text("number-pad"),
+                    crate::i18n::text("use-the-1-9-keys-on-the-number-pad"),
+                );
+                app.toggle(
+                    ui,
+                    "feature.useHotKeyToMoveWindowToDesktopNumber.useFunctionKeys",
+                    Child,
+                    crate::i18n::text("function-keys"),
+                    crate::i18n::text("use-f1-f9-to-select-the-corresponding-desktop"),
+                );
+            },
+        );
+        self.toggle(
+            ui,
+            "feature.useHotKeyToMoveWindowToDesktopNumber.follow",
+            Card,
+            crate::i18n::text("follow-moved-window"),
+            crate::i18n::text("switch-to-the-target-desktop-after-moving-a-window"),
         );
     }
     fn page_advanced(&mut self, ui: &mut egui::Ui) {

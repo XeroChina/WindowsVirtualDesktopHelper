@@ -154,11 +154,50 @@ impl App {
             return;
         }
         let i = self.snapshot.current;
+        if matches!(
+            action,
+            Action::MoveToDesktop(_) | Action::MoveWindowForward | Action::MoveWindowBackward
+        ) {
+            let target = match action {
+                Action::MoveToDesktop(n) => (n < self.snapshot.desktops.len()).then_some(n),
+                Action::MoveWindowForward => {
+                    (i + 1 < self.snapshot.desktops.len()).then_some(i + 1)
+                }
+                Action::MoveWindowBackward => i.checked_sub(1),
+                _ => None,
+            };
+            let Some(n) = target else {
+                return;
+            };
+            let Some(target_hwnd) = (unsafe { foreground_movable_window() }) else {
+                return;
+            };
+            let follow = self
+                .settings
+                .bool("feature.useHotKeyToMoveWindowToDesktopNumber.follow");
+            let result = self
+                .connection
+                .manager()
+                .ok_or(crate::i18n::text("desktop-connection-is-unavailable").into())
+                .and_then(|m| {
+                    m.move_window_to_desktop(target_hwnd, n)?;
+                    if follow {
+                        m.switch(n)?;
+                    }
+                    Ok(())
+                });
+            if let Err(e) = result {
+                platform::log(&e);
+            }
+            let _ = self.refresh();
+            return;
+        }
         let target = match action {
             Action::Desktop(n) => Some(n),
             Action::Forward => (i + 1 < self.snapshot.desktops.len()).then_some(i + 1),
             Action::Backward => i.checked_sub(1),
             Action::Previous => self.history.previous(&self.snapshot),
+            _ => None,
         };
         let Some(n) = target else {
             return;
@@ -304,6 +343,153 @@ impl App {
             _ => {}
         }
     }
+    unsafe fn status_menu(&mut self) {
+        let _ = self.refresh();
+        let menu = CreatePopupMenu();
+        for (i, d) in self.snapshot.desktops.iter().enumerate() {
+            let flags = MF_STRING
+                | if i == self.snapshot.current {
+                    MF_CHECKED
+                } else {
+                    0
+                };
+            AppendMenuW(menu, flags, 100 + i, wide(&d.name).as_ptr());
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        let can_rename = self
+            .connection
+            .manager()
+            .is_some_and(DesktopManager::can_rename);
+        let can_remove = self.snapshot.desktops.len() > 1;
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            1,
+            wide(crate::i18n::text("new-desktop")).as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING | if can_rename { 0 } else { MF_GRAYED },
+            2,
+            wide(crate::i18n::text("rename-desktop")).as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING | if can_remove { 0 } else { MF_GRAYED },
+            3,
+            wide(crate::i18n::text("delete-desktop")).as_ptr(),
+        );
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            4,
+            wide(crate::i18n::text("settings")).as_ptr(),
+        );
+        let mut pt = std::mem::zeroed();
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(self.hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            0,
+            self.hwnd,
+            std::ptr::null(),
+        ) as usize;
+        DestroyMenu(menu);
+        PostMessageW(self.hwnd, WM_NULL, 0, 0);
+        match cmd {
+            n if n >= 100 => self.execute(Action::Desktop(n - 100)),
+            1 => {
+                let result = self
+                    .connection
+                    .manager()
+                    .ok_or(crate::i18n::text("desktop-connection-is-unavailable").into())
+                    .and_then(DesktopManager::create_desktop);
+                match result {
+                    Ok(new_id) => {
+                        if self.refresh().is_ok() {
+                            if let Some(idx) = self
+                                .snapshot
+                                .desktops
+                                .iter()
+                                .position(|d| d.id == new_id)
+                                .or_else(|| self.snapshot.desktops.len().checked_sub(1))
+                            {
+                                if let Some(m) = self.connection.manager() {
+                                    if let Err(e) = m.switch(idx) {
+                                        platform::log(&e);
+                                    }
+                                }
+                            }
+                            let _ = self.refresh();
+                        }
+                    }
+                    Err(e) => platform::report(&e),
+                }
+            }
+            2 => {
+                let current_idx = self.snapshot.current;
+                let current_name = self.snapshot.active().name.clone();
+                if let Some(name) =
+                    ui::rename_dialog::prompt(&current_name, ui::dark(&self.settings))
+                {
+                    let result = self
+                        .connection
+                        .manager()
+                        .ok_or(crate::i18n::text("desktop-connection-is-unavailable").into())
+                        .and_then(|m| m.rename_desktop(current_idx, &name));
+                    match result {
+                        Ok(()) => {
+                            let _ = self.refresh();
+                        }
+                        Err(e) => platform::report(&e),
+                    }
+                }
+            }
+            3 => {
+                let current_idx = self.snapshot.current;
+                let result = self
+                    .connection
+                    .manager()
+                    .ok_or(crate::i18n::text("desktop-connection-is-unavailable").into())
+                    .and_then(|m| m.remove_desktop(current_idx));
+                match result {
+                    Ok(()) => {
+                        let _ = self.refresh();
+                    }
+                    Err(e) => platform::report(&e),
+                }
+            }
+            4 => self.open_settings(),
+            _ => {}
+        }
+    }
+}
+unsafe fn foreground_movable_window() -> Option<HWND> {
+    let hwnd = GetForegroundWindow();
+    if hwnd.is_null() || IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 {
+        return None;
+    }
+    let mut pid = 0;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid == GetCurrentProcessId() {
+        return None;
+    }
+    let mut buf = [0u16; 128];
+    let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    if len > 0 {
+        let name = String::from_utf16_lossy(&buf[..len as usize]);
+        if matches!(
+            name.as_str(),
+            "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW"
+        ) {
+            return None;
+        }
+    }
+    Some(hwnd)
 }
 pub fn run() -> Result<(), String> {
     let settings = Settings::load()?;
@@ -402,7 +588,7 @@ pub fn run() -> Result<(), String> {
             history: History::default(),
             hotkeys: Hotkeys::new(hwnd),
             tray: ui::tray::Tray::new(hwnd),
-            status: ui::overlay::Overlays::new(),
+            status: ui::overlay::Overlays::with_host(hwnd),
             overlay: ui::overlay::Overlays::new(),
             settings_process: None,
             hwnd,
@@ -493,7 +679,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isiz
         // dispatch releases its borrow; never alias mutable application state.
         if matches!(
             msg,
-            0x8001..=0x8004 | WM_HOTKEY | WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DISPLAYCHANGE
+            0x8001..=0x8004
+                | ui::overlay::STATUS_MENU
+                | ui::overlay::STATUS_WHEEL
+                | WM_HOTKEY
+                | WM_SETTINGCHANGE
+                | WM_THEMECHANGED
+                | WM_DISPLAYCHANGE
         ) || msg >= 0xc000
             || (msg == WM_TIMER && matches!(w, CONNECTION_RETRY | TRAY_RETRY))
         {
@@ -637,6 +829,23 @@ unsafe fn dispatch(app: &mut App, hwnd: HWND, msg: u32, w: usize, l: isize) -> i
                         }
                     }
                     _ => app.open_settings(),
+                }
+            }
+            0
+        }
+        ui::overlay::STATUS_MENU => {
+            app.status_menu();
+            0
+        }
+        ui::overlay::STATUS_WHEEL => {
+            let steps = w as isize;
+            if steps > 0 {
+                for _ in 0..steps.min(8) {
+                    app.execute(Action::Forward);
+                }
+            } else if steps < 0 {
+                for _ in 0..(-steps).min(8) {
+                    app.execute(Action::Backward);
                 }
             }
             0

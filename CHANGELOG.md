@@ -10,6 +10,8 @@
 * The always-visible desktop name fades out completely while the mouse pointer is over it, so it never covers what you’re working on. Turned on by default and can be switched off in Settings.
 * Store portable settings, logs, and custom translations in a Data subfolder beside the executable.
 * Settings and the configuration editor no longer require installing Microsoft Windows App Runtime; the app now runs as a standalone zero-dependency executable.
+* Turn off click-through on the always-visible desktop label to right-click for quick desktop management (switch, new, rename, delete) or scroll the mouse wheel to switch desktops, with an optional scroll-direction invert toggle.
+* Send the active window to the previous desktop, next desktop, or desktops 1–9 using customizable keyboard shortcuts. By default you stay on the current desktop; turn on "Follow moved window" to switch along with it.
 
 ## Changes
 * Add `it`, `ja` and `ko` Fluent catalogs (all 234 messages), declare them as MSIX resource languages, and support them in the screenshot script. Regional variants such as `it-CH`, `ja-JP` and `ko-KR` resolve to them.
@@ -22,6 +24,10 @@
 * Add `feature.showDesktopStatusOverlay.fadeOnHover` (default `true`). The click-through status overlay polls the pointer every 50 ms and fades to zero opacity while hovered; a label recreated under the pointer starts hidden.
 * Resolve user data through `platform::data_dir()`: unpackaged builds use `<exe_dir>\Data` for `.config` files, `app.log` / `app.previous.log`, and external `.ftl` catalogs; packaged MSIX builds continue using `%APPDATA%\WindowsVirtualDesktopHelper`.
 * Replace `windows-reactor` (WinUI 3) with pure Rust `eframe`/`egui` (`wgpu` renderer) for the on-demand `--settings-ui` process, with runtime Windows system CJK font loading and multi-viewport configuration editor. Remove `Microsoft.WindowsAppRuntime.2` from MSIX, WinGet, and Scoop templates.
+* Extend `src/platform/desktop.rs` and `src/platform/profiles.rs` with vtable slots for `MoveViewToDesktop`, `CreateDesktop`, `RemoveDesktop`, and `SetDesktopName`, connect `IApplicationViewCollection` for cross-process window movement (`GA_ROOTOWNER` fallback), and dynamically load `WindowsCreateString`/`WindowsDeleteString` from `combase.dll` via an RAII `HString` wrapper.
+* Add `src/ui/rename_dialog.rs` as a DPI-scaled Win32 modal input dialog reusing `settings_process::set_caption_icons` and `ui::theme`. Make `Overlays` interactive when `feature.showDesktopStatusOverlay.clickThrough` is `false` (default `true`), disabling `fadeOnHover` in interactive mode and posting `STATUS_MENU`/`STATUS_WHEEL` to the host window.
+* Add 13 configuration defaults (85 total): `feature.showDesktopStatusOverlay.{clickThrough,wheelScroll,wheelInvert}`, `feature.useHotKeyToMoveWindowToDesktopNumber{,.hotkey,.useDigits,.useNumpadDigits,.useFunctionKeys,.follow}`, `feature.useHotKeyToMoveWindowForward{,.hotkey}`, and `feature.useHotKeyToMoveWindowBackward{,.hotkey}`. Add `MoveToDesktop1..N`, `MoveWindowForward`/`MoveToDesktopForward`, and `MoveWindowBackward`/`MoveToDesktopBackward` hotkey actions.
+* Add 23 localization keys across all nine `.ftl` catalogs and update `docs/Settings.md`, `docs/Hotkeys.md`, and `docs/architecture.md`.
 
 ## Fixes
 * Smooth uneven edges on tray numbers, initials, and arrows at Windows display scaling levels.

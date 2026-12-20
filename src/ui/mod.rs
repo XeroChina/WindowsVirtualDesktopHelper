@@ -1,6 +1,7 @@
 mod colors;
 mod config_editor;
 pub mod overlay;
+pub mod rename_dialog;
 pub mod settings;
 pub mod settings_process;
 pub mod shortcut_capture;

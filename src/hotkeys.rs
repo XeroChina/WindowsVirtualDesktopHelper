@@ -6,6 +6,9 @@ pub enum Action {
     Backward,
     Previous,
     Desktop(usize),
+    MoveWindowForward,
+    MoveWindowBackward,
+    MoveToDesktop(usize),
 }
 impl Action {
     pub fn parse(s: &str) -> Result<Self, String> {
@@ -14,11 +17,19 @@ impl Action {
             "desktopforward" => Ok(Self::Forward),
             "desktopbackward" => Ok(Self::Backward),
             "previousdesktop" => Ok(Self::Previous),
+            "movewindowforward" | "movetodesktopforward" => Ok(Self::MoveWindowForward),
+            "movewindowbackward" | "movetodesktopbackward" => Ok(Self::MoveWindowBackward),
             _ => s
-                .strip_prefix("desktop")
+                .strip_prefix("movetodesktop")
                 .and_then(|s| s.parse::<usize>().ok())
                 .filter(|n| *n > 0)
-                .map(|n| Self::Desktop(n - 1))
+                .map(|n| Self::MoveToDesktop(n - 1))
+                .or_else(|| {
+                    s.strip_prefix("desktop")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|n| *n > 0)
+                        .map(|n| Self::Desktop(n - 1))
+                })
                 .ok_or_else(|| {
                     crate::i18n::format("unknown-action", &[("action", (s).to_string().into())])
                 }),
@@ -81,25 +92,34 @@ pub fn bindings(s: &Settings) -> Result<Vec<Binding>, String> {
         ("useHotKeyToJumpToPreviousDesktop", "PreviousDesktop"),
         ("useHotKeyToSwitchDesktopForward", "DesktopForward"),
         ("useHotKeyToSwitchDesktopBackward", "DesktopBackward"),
+        ("useHotKeyToMoveWindowForward", "MoveWindowForward"),
+        ("useHotKeyToMoveWindowBackward", "MoveWindowBackward"),
     ] {
         let k = format!("feature.{feature}");
         if s.bool(&k) {
             list.push(format!("{} = {action}", s.get(&format!("{k}.hotkey"))));
         }
     }
-    let k = "feature.useHotKeyToJumpToDesktopNumber";
-    if s.bool(k) {
-        for n in 1..=9 {
-            for (suffix, prefix) in [
-                ("useDigits", "D"),
-                ("useNumpadDigits", "NumPad"),
-                ("useFunctionKeys", "F"),
-            ] {
-                if s.bool(&format!("{k}.{suffix}")) {
-                    list.push(format!(
-                        "{} + {prefix}{n} = Desktop{n}",
-                        s.get(&format!("{k}.hotkey"))
-                    ));
+    for (k, action_prefix) in [
+        ("feature.useHotKeyToJumpToDesktopNumber", "Desktop"),
+        (
+            "feature.useHotKeyToMoveWindowToDesktopNumber",
+            "MoveToDesktop",
+        ),
+    ] {
+        if s.bool(k) {
+            for n in 1..=9 {
+                for (suffix, prefix) in [
+                    ("useDigits", "D"),
+                    ("useNumpadDigits", "NumPad"),
+                    ("useFunctionKeys", "F"),
+                ] {
+                    if s.bool(&format!("{k}.{suffix}")) {
+                        list.push(format!(
+                            "{} + {prefix}{n} = {action_prefix}{n}",
+                            s.get(&format!("{k}.hotkey"))
+                        ));
+                    }
                 }
             }
         }
@@ -296,5 +316,40 @@ mod tests {
         assert!(parse("Alt + A + B = Desktop1").is_err());
         assert!(parse("A = Desktop1").is_err());
         assert!(parse("Alt + A = Desktop0").is_err());
+        assert_eq!(
+            parse("Ctrl + Shift + Right = MoveWindowForward")
+                .unwrap()
+                .action,
+            Action::MoveWindowForward
+        );
+        assert_eq!(
+            parse("Ctrl + Shift + Left = MoveToDesktopBackward")
+                .unwrap()
+                .action,
+            Action::MoveWindowBackward
+        );
+        assert_eq!(
+            parse("Ctrl + Shift + D3 = MoveToDesktop3").unwrap().action,
+            Action::MoveToDesktop(2)
+        );
+        assert!(parse("Ctrl + Shift + D0 = MoveToDesktop0").is_err());
+    }
+    #[test]
+    fn move_window_bindings_follow_settings() {
+        let mut s = Settings {
+            config: Default::default(),
+            arguments: Default::default(),
+            path: Default::default(),
+        };
+        assert!(bindings(&s).unwrap().is_empty());
+        s.set("feature.useHotKeyToMoveWindowForward", "true");
+        s.set("feature.useHotKeyToMoveWindowBackward", "true");
+        s.set("feature.useHotKeyToMoveWindowToDesktopNumber", "true");
+        let list = bindings(&s).unwrap();
+        assert_eq!(list.len(), 11);
+        assert!(list.iter().any(|b| b.action == Action::MoveWindowForward));
+        assert!(list.iter().any(|b| b.action == Action::MoveWindowBackward));
+        assert!(list.iter().any(|b| b.action == Action::MoveToDesktop(0)));
+        assert!(list.iter().any(|b| b.action == Action::MoveToDesktop(8)));
     }
 }

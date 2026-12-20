@@ -4,8 +4,18 @@ use super::{profiles::PROFILES, registry};
 use std::{ffi::c_void, marker::PhantomData, rc::Rc};
 use windows_sys::{
     core::GUID,
-    Win32::{System::Com::*, System::Registry::HKEY_CURRENT_USER},
+    Win32::{
+        Foundation::{FreeLibrary, HMODULE, HWND},
+        System::{
+            Com::*,
+            LibraryLoader::{GetProcAddress, LoadLibraryW},
+            Registry::HKEY_CURRENT_USER,
+        },
+        UI::WindowsAndMessaging::{GetAncestor, GA_ROOTOWNER},
+    },
 };
+const IID_APPLICATION_VIEW_COLLECTION: u128 = 0x1841c6d74f9d42c0af418747538f10e5;
+const GET_VIEW_FOR_HWND_SLOT: usize = 6;
 type Ptr = *mut c_void;
 pub struct Profile {
     pub name: &'static str,
@@ -13,6 +23,11 @@ pub struct Profile {
     pub desktop: GUID,
     pub monitor: bool,
     pub extra_current: bool,
+    pub move_view: usize,
+    pub create_slot: usize,
+    pub create_monitor: bool,
+    pub remove_slot: usize,
+    pub rename_slot: Option<usize>,
 }
 struct Com(Ptr, PhantomData<Rc<()>>);
 impl Com {
@@ -34,6 +49,73 @@ impl Drop for Com {
             f(self.0);
         }
     }
+}
+struct HString {
+    module: HMODULE,
+    raw: Ptr,
+    delete: unsafe extern "system" fn(Ptr) -> i32,
+}
+impl HString {
+    fn new(text: &str) -> Result<Self, String> {
+        unsafe {
+            let module = LoadLibraryW(super::wide("combase.dll").as_ptr());
+            if module.is_null() {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            let create_proc = GetProcAddress(module, b"WindowsCreateString\0".as_ptr());
+            let delete_proc = GetProcAddress(module, b"WindowsDeleteString\0".as_ptr());
+            let (Some(create_proc), Some(delete_proc)) = (create_proc, delete_proc) else {
+                FreeLibrary(module);
+                return Err(crate::i18n::text("desktop-operation-unsupported").into());
+            };
+            let create: unsafe extern "system" fn(*const u16, u32, *mut Ptr) -> i32 =
+                std::mem::transmute(create_proc);
+            let delete: unsafe extern "system" fn(Ptr) -> i32 = std::mem::transmute(delete_proc);
+            let utf16: Vec<u16> = text.encode_utf16().collect();
+            let mut raw = std::ptr::null_mut();
+            let hr = create(utf16.as_ptr(), utf16.len() as u32, &mut raw);
+            if hr < 0 {
+                FreeLibrary(module);
+                return Err(format!("WindowsCreateString HRESULT 0x{:08X}", hr as u32));
+            }
+            Ok(Self {
+                module,
+                raw,
+                delete,
+            })
+        }
+    }
+}
+impl Drop for HString {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.raw.is_null() {
+                (self.delete)(self.raw);
+            }
+            if !self.module.is_null() {
+                FreeLibrary(self.module);
+            }
+        }
+    }
+}
+fn guid_to_u128(id: GUID) -> u128 {
+    ((id.data1 as u128) << 96)
+        | ((id.data2 as u128) << 80)
+        | ((id.data3 as u128) << 64)
+        | u64::from_be_bytes(id.data4) as u128
+}
+pub fn normalize_desktop_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Desktop name cannot be empty".into());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("Desktop name cannot contain control characters".into());
+    }
+    if trimmed.chars().count() > 128 {
+        return Err("Desktop name is too long (maximum 128 characters)".into());
+    }
+    Ok(trimmed.to_string())
 }
 fn check(hr: i32) -> Result<(), String> {
     if hr < 0 {
@@ -60,6 +142,7 @@ impl Snapshot {
 pub struct DesktopManager {
     manager: Com,
     public: Option<Com>,
+    views: Option<Com>,
     profile: &'static Profile,
 }
 impl DesktopManager {
@@ -102,6 +185,7 @@ impl DesktopManager {
                     let mut result = Self {
                         manager: Com::new(manager)?,
                         public: None,
+                        views: None,
                         profile,
                     };
                     if result.snapshot().is_ok() {
@@ -115,6 +199,15 @@ impl DesktopManager {
                         ) >= 0
                         {
                             result.public = Com::new(public).ok();
+                        }
+                        let mut views = std::ptr::null_mut();
+                        let views_iid = GUID::from_u128(IID_APPLICATION_VIEW_COLLECTION);
+                        if query(shell.0, &views_iid, &views_iid, &mut views) >= 0 {
+                            result.views = Com::new(views).ok();
+                        } else {
+                            super::log(
+                                "IApplicationViewCollection unavailable; moving windows disabled",
+                            );
                         }
                         super::log(&format!(
                             "Connected to the virtual desktop interface ({})",
@@ -132,26 +225,17 @@ impl DesktopManager {
     }
     /// Published IVirtualDesktopManager API: attribute a foreground event to the
     /// window's actual desktop, even when delivery races with a desktop switch.
-    pub fn window_desktop(
-        &self,
-        hwnd: windows_sys::Win32::Foundation::HWND,
-    ) -> Result<u128, String> {
+    pub fn window_desktop(&self, hwnd: HWND) -> Result<u128, String> {
         let public = self
             .public
             .as_ref()
             .ok_or(crate::i18n::text("window-desktop-api-unavailable"))?;
         unsafe {
             let mut id = GUID::from_u128(0);
-            let f: unsafe extern "system" fn(
-                Ptr,
-                windows_sys::Win32::Foundation::HWND,
-                *mut GUID,
-            ) -> i32 = std::mem::transmute(public.slot(4));
+            let f: unsafe extern "system" fn(Ptr, HWND, *mut GUID) -> i32 =
+                std::mem::transmute(public.slot(4));
             check(f(public.0, hwnd, &mut id))?;
-            Ok(((id.data1 as u128) << 96)
-                | ((id.data2 as u128) << 80)
-                | ((id.data3 as u128) << 64)
-                | u64::from_be_bytes(id.data4) as u128)
+            Ok(guid_to_u128(id))
         }
     }
     pub fn profile(&self) -> &str {
@@ -212,10 +296,7 @@ impl DesktopManager {
             let f: unsafe extern "system" fn(Ptr, *mut GUID) -> i32 =
                 std::mem::transmute(desktop.slot(4));
             check(f(desktop.0, &mut id))?;
-            Ok(((id.data1 as u128) << 96)
-                | ((id.data2 as u128) << 80)
-                | ((id.data3 as u128) << 64)
-                | u64::from_be_bytes(id.data4) as u128)
+            Ok(guid_to_u128(id))
         }
     }
     pub fn snapshot(&self) -> Result<Snapshot, String> {
@@ -267,6 +348,87 @@ impl DesktopManager {
             check(hr)
         }
     }
+    pub fn move_window_to_desktop(&self, hwnd: HWND, index: usize) -> Result<(), String> {
+        let views = self
+            .views
+            .as_ref()
+            .ok_or(crate::i18n::text("desktop-operation-unsupported"))?;
+        let desktops = self.desktops()?;
+        let target = desktops
+            .get(index)
+            .ok_or(crate::i18n::text("desktop-number-is-out-of-range"))?;
+        unsafe {
+            let get_view: unsafe extern "system" fn(Ptr, HWND, *mut Ptr) -> i32 =
+                std::mem::transmute(views.slot(GET_VIEW_FOR_HWND_SLOT));
+            let mut view = std::ptr::null_mut();
+            let mut hr = get_view(views.0, hwnd, &mut view);
+            if hr < 0 || view.is_null() {
+                let root = GetAncestor(hwnd, GA_ROOTOWNER);
+                if !root.is_null() && root != hwnd {
+                    view = std::ptr::null_mut();
+                    hr = get_view(views.0, root, &mut view);
+                }
+            }
+            check(hr)?;
+            let view = Com::new(view)?;
+            let move_view: unsafe extern "system" fn(Ptr, Ptr, Ptr) -> i32 =
+                std::mem::transmute(self.manager.slot(self.profile.move_view));
+            check(move_view(self.manager.0, view.0, target.0))
+        }
+    }
+    pub fn create_desktop(&self) -> Result<u128, String> {
+        unsafe {
+            let mut out = std::ptr::null_mut();
+            let hr = if self.profile.create_monitor {
+                let f: unsafe extern "system" fn(Ptr, Ptr, *mut Ptr) -> i32 =
+                    std::mem::transmute(self.manager.slot(self.profile.create_slot));
+                f(self.manager.0, std::ptr::null_mut(), &mut out)
+            } else {
+                let f: unsafe extern "system" fn(Ptr, *mut Ptr) -> i32 =
+                    std::mem::transmute(self.manager.slot(self.profile.create_slot));
+                f(self.manager.0, &mut out)
+            };
+            check(hr)?;
+            let created = Com::new(out)?;
+            Self::id(&created)
+        }
+    }
+    pub fn can_rename(&self) -> bool {
+        self.profile.rename_slot.is_some()
+    }
+    pub fn rename_desktop(&self, index: usize, name: &str) -> Result<(), String> {
+        let slot = self
+            .profile
+            .rename_slot
+            .ok_or(crate::i18n::text("desktop-operation-unsupported"))?;
+        let normalized = normalize_desktop_name(name)?;
+        let desktops = self.desktops()?;
+        let desktop = desktops
+            .get(index)
+            .ok_or(crate::i18n::text("desktop-number-is-out-of-range"))?;
+        let hstring = HString::new(&normalized)?;
+        unsafe {
+            let f: unsafe extern "system" fn(Ptr, Ptr, Ptr) -> i32 =
+                std::mem::transmute(self.manager.slot(slot));
+            check(f(self.manager.0, desktop.0, hstring.raw))
+        }
+    }
+    pub fn remove_desktop(&self, index: usize) -> Result<(), String> {
+        let desktops = self.desktops()?;
+        if desktops.len() <= 1 {
+            return Err(crate::i18n::text("cannot-remove-last-desktop").into());
+        }
+        let desktop = desktops
+            .get(index)
+            .ok_or(crate::i18n::text("desktop-number-is-out-of-range"))?;
+        let fallback_index = if index > 0 { index - 1 } else { 1 };
+        let fallback = &desktops[fallback_index];
+        unsafe {
+            let f: unsafe extern "system" fn(Ptr, Ptr, Ptr) -> i32 =
+                std::mem::transmute(self.manager.slot(self.profile.remove_slot));
+            check(f(self.manager.0, desktop.0, fallback.0))
+        }
+    }
 }
 #[derive(Default)]
 pub struct History {
@@ -295,6 +457,27 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn normalize_desktop_name_trims_and_validates() {
+        assert_eq!(normalize_desktop_name("  Work  ").unwrap(), "Work");
+        assert!(normalize_desktop_name("").is_err());
+        assert!(normalize_desktop_name("   \t ").is_err());
+        assert!(normalize_desktop_name("line1\nline2").is_err());
+        assert!(normalize_desktop_name(&"a".repeat(128)).is_ok());
+        assert!(normalize_desktop_name(&"a".repeat(129)).is_err());
+    }
+    #[test]
+    fn profiles_have_valid_vtable_slots() {
+        assert!(!PROFILES.is_empty());
+        for profile in PROFILES {
+            assert_eq!(profile.move_view, 4, "{}", profile.name);
+            assert!(profile.create_slot >= 10, "{}", profile.name);
+            assert!(profile.remove_slot > profile.create_slot, "{}", profile.name);
+            if let Some(rename) = profile.rename_slot {
+                assert!(rename > profile.remove_slot, "{}", profile.name);
+            }
+        }
+    }
     #[test]
     fn history_survives_reorder_and_removal() {
         let mut h = History::default();

@@ -122,7 +122,10 @@ If Explorer restarts or its desktop service is temporarily unavailable, the help
 | feature.showDesktopStatusOverlay.translucent | ``true`` |  |
 | feature.showDesktopStatusOverlay.showOnAllMonitors | ``true`` |  |
 | feature.showDesktopStatusOverlay.position | ``"topcenter"`` |  |
-| feature.showDesktopStatusOverlay.fadeOnHover | ``true`` | If enabled, the always-visible label fades out completely while the mouse pointer is over it, and fades back in when the pointer leaves. |
+| feature.showDesktopStatusOverlay.fadeOnHover | ``true`` | If enabled, a click-through always-visible label fades out completely while the mouse pointer is over it, and fades back in when the pointer leaves. Disabled automatically when click-through is turned off. |
+| feature.showDesktopStatusOverlay.clickThrough | ``true`` | If enabled, clicks pass through the always-visible desktop label. Turn off to right-click for desktop actions (switch, new, rename, delete) or scroll the mouse wheel to switch desktops. |
+| feature.showDesktopStatusOverlay.wheelScroll | ``true`` | When click-through is off, scroll the mouse wheel over the always-visible label to switch desktops. |
+| feature.showDesktopStatusOverlay.wheelInvert | ``false`` | Reverses the scroll wheel switching direction on the always-visible label. |
 | feature.useHotKeyToJumpToDesktopNumber | ``false`` |  |
 | feature.useHotKeyToJumpToDesktopNumber.useDigits | ``true`` | If enabled, the Jump To Desktop feature registers the Keyboard digits |
 | feature.useHotKeyToJumpToDesktopNumber.useNumpadDigits | ``true`` | If enabled, the Jump To Desktop feature registers the Numpad digits |
@@ -134,6 +137,16 @@ If Explorer restarts or its desktop service is temporarily unavailable, the help
 | feature.useHotKeyToSwitchDesktopForward.hotkey | ``"Alt + Right"`` |  |
 | feature.useHotKeyToSwitchDesktopBackward | ``false`` |  |
 | feature.useHotKeyToSwitchDesktopBackward.hotkey | ``"Alt + Left"`` |  |
+| feature.useHotKeyToMoveWindowToDesktopNumber | ``false`` | Enable shortcuts to move the active window directly to desktops 1–9. |
+| feature.useHotKeyToMoveWindowToDesktopNumber.hotkey | ``"Ctrl + Shift"`` | Modifier keys used with desktop numbers to move the active window. |
+| feature.useHotKeyToMoveWindowToDesktopNumber.useDigits | ``true`` | Use number row digits (1–9) to move the active window. |
+| feature.useHotKeyToMoveWindowToDesktopNumber.useNumpadDigits | ``false`` | Use numpad digits (1–9) to move the active window. |
+| feature.useHotKeyToMoveWindowToDesktopNumber.useFunctionKeys | ``false`` | Use F1–F9 to move the active window. |
+| feature.useHotKeyToMoveWindowToDesktopNumber.follow | ``false`` | Switch to the target desktop after moving the active window. When false, stay on the current desktop. |
+| feature.useHotKeyToMoveWindowForward | ``false`` | Enable a hotkey to move the active window to the next desktop. |
+| feature.useHotKeyToMoveWindowForward.hotkey | ``"Ctrl + Shift + Right"`` |  |
+| feature.useHotKeyToMoveWindowBackward | ``false`` | Enable a hotkey to move the active window to the previous desktop. |
+| feature.useHotKeyToMoveWindowBackward.hotkey | ``"Ctrl + Shift + Left"`` |  |
 | feature.showDesktopNumberInIconTray | ``true`` |  |
 | feature.showDesktopNumberInIconTray.clickToOpenTaskView | ``true`` |  |
 | feature.showDesktopNameInIconTray | ``false`` |  |

@@ -59,6 +59,9 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("feature.showDesktopStatusOverlay.showOnAllMonitors", "true"),
     ("feature.showDesktopStatusOverlay.position", "topcenter"),
     ("feature.showDesktopStatusOverlay.fadeOnHover", "true"),
+    ("feature.showDesktopStatusOverlay.clickThrough", "true"),
+    ("feature.showDesktopStatusOverlay.wheelScroll", "true"),
+    ("feature.showDesktopStatusOverlay.wheelInvert", "false"),
     ("feature.useHotKeyToJumpToDesktopNumber", "false"),
     ("feature.useHotKeyToJumpToDesktopNumber.hotkey", "Alt"),
     ("feature.useHotKeyToJumpToDesktopNumber.useDigits", "true"),
@@ -84,6 +87,34 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     (
         "feature.useHotKeyToSwitchDesktopBackward.hotkey",
         "Alt + Left",
+    ),
+    ("feature.useHotKeyToMoveWindowToDesktopNumber", "false"),
+    (
+        "feature.useHotKeyToMoveWindowToDesktopNumber.hotkey",
+        "Ctrl + Shift",
+    ),
+    (
+        "feature.useHotKeyToMoveWindowToDesktopNumber.useDigits",
+        "true",
+    ),
+    (
+        "feature.useHotKeyToMoveWindowToDesktopNumber.useNumpadDigits",
+        "false",
+    ),
+    (
+        "feature.useHotKeyToMoveWindowToDesktopNumber.useFunctionKeys",
+        "false",
+    ),
+    ("feature.useHotKeyToMoveWindowToDesktopNumber.follow", "false"),
+    ("feature.useHotKeyToMoveWindowForward", "false"),
+    (
+        "feature.useHotKeyToMoveWindowForward.hotkey",
+        "Ctrl + Shift + Right",
+    ),
+    ("feature.useHotKeyToMoveWindowBackward", "false"),
+    (
+        "feature.useHotKeyToMoveWindowBackward.hotkey",
+        "Ctrl + Shift + Left",
     ),
     ("feature.showDesktopNumberInIconTray", "true"),
     (

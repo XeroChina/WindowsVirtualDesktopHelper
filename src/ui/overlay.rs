@@ -15,6 +15,10 @@ const HOVER_TIMER: usize = 3;
 const HOVER_POLL_MS: u32 = 50;
 /// Alpha change per fade frame.
 const FADE_STEP: u8 = 20;
+/// Posted to the host window when the user right-clicks an interactive status label.
+pub const STATUS_MENU: u32 = WM_APP + 40;
+/// Posted to the host window with signed desktop-switch steps in `wParam`.
+pub const STATUS_WHEEL: u32 = WM_APP + 41;
 /// One appearance model for real overlay windows and the Settings preview.
 pub struct Appearance {
     pub width: i32,
@@ -128,8 +132,13 @@ pub fn preview_pixels(
             ),
             alpha: appearance.opacity,
             target: appearance.opacity,
+            host: std::ptr::null_mut(),
+            click_through: true,
             hover_fade: false,
             hovered: false,
+            wheel_scroll: false,
+            wheel_invert: false,
+            wheel_delta: 0,
             border: appearance.border,
             radius: (appearance.radius as f64 * scale).round() as i32,
             stroke: scale.round().max(1.) as i32,
@@ -179,11 +188,19 @@ pub fn preview_pixels(
 
 pub struct Overlays {
     windows: Vec<HWND>,
+    host: HWND,
 }
 impl Overlays {
     pub fn new() -> Self {
         Self {
             windows: Vec::new(),
+            host: std::ptr::null_mut(),
+        }
+    }
+    pub fn with_host(host: HWND) -> Self {
+        Self {
+            windows: Vec::new(),
+            host,
         }
     }
     pub fn clear(&mut self) {
@@ -204,8 +221,15 @@ impl Overlays {
                 "feature.showDesktopSwitchOverlay"
             };
             let appearance = Appearance::new(s, status);
-            // Only the always-visible label fades away under the pointer.
-            let hover_fade = status && s.bool("feature.showDesktopStatusOverlay.fadeOnHover");
+            let click_through = !status
+                || self.host.is_null()
+                || s.bool("feature.showDesktopStatusOverlay.clickThrough");
+            // Only a click-through always-visible label fades away under the pointer.
+            let hover_fade =
+                status && click_through && s.bool("feature.showDesktopStatusOverlay.fadeOnHover");
+            let wheel_scroll =
+                status && !click_through && s.bool("feature.showDesktopStatusOverlay.wheelScroll");
+            let wheel_invert = s.bool("feature.showDesktopStatusOverlay.wheelInvert");
             let mut cursor = POINT { x: 0, y: 0 };
             let has_cursor = GetCursorPos(&mut cursor) != 0;
             let mut monitors = Vec::<(RECT, u32)>::new();
@@ -260,16 +284,22 @@ impl Overlays {
                     stroke: scale(1, dpi).max(1),
                     alpha: if animate || hovered { 0 } else { target },
                     target,
+                    host: self.host,
+                    click_through,
                     hover_fade,
                     hovered,
+                    wheel_scroll,
+                    wheel_invert,
+                    wheel_delta: 0,
                 });
                 let ptr = Box::into_raw(state);
+                let ex_style = WS_EX_TOOLWINDOW
+                    | WS_EX_TOPMOST
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_LAYERED
+                    | if click_through { WS_EX_TRANSPARENT } else { 0 };
                 let hwnd = CreateWindowExW(
-                    WS_EX_TOOLWINDOW
-                        | WS_EX_TOPMOST
-                        | WS_EX_NOACTIVATE
-                        | WS_EX_LAYERED
-                        | WS_EX_TRANSPARENT,
+                    ex_style,
                     class.as_ptr(),
                     wide(label).as_ptr(),
                     WS_POPUP,
@@ -337,10 +367,15 @@ struct State {
     font: HFONT,
     alpha: u8,
     target: u8,
+    host: HWND,
+    click_through: bool,
     /// Fade out completely while the pointer is over the window.
     hover_fade: bool,
     /// Whether the pointer was over the window at the last poll.
     hovered: bool,
+    wheel_scroll: bool,
+    wheel_invert: bool,
+    wheel_delta: i32,
     border: bool,
     radius: i32,
     stroke: i32,
@@ -430,6 +465,19 @@ fn fade_step(alpha: u8, goal: u8) -> u8 {
         alpha.saturating_sub(FADE_STEP).max(goal)
     }
 }
+/// Convert raw WM_MOUSEWHEEL delta into signed desktop-switch steps.
+/// Scrolling up (positive delta) switches backward unless inverted.
+fn wheel_steps(acc: &mut i32, delta: i16, invert: bool) -> i32 {
+    let notch = WHEEL_DELTA as i32;
+    *acc += delta as i32;
+    let steps = *acc / notch;
+    *acc -= steps * notch;
+    if invert {
+        steps
+    } else {
+        -steps
+    }
+}
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
     if msg == WM_NCCREATE {
         let cs = &*(l as *const CREATESTRUCTW);
@@ -441,7 +489,32 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isiz
         return DefWindowProcW(hwnd, msg, w, l);
     }
     match msg {
-        WM_NCHITTEST => HTTRANSPARENT as isize,
+        WM_NCHITTEST => {
+            if (*ptr).click_through {
+                HTTRANSPARENT as isize
+            } else {
+                HTCLIENT as isize
+            }
+        }
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
+        WM_RBUTTONUP => {
+            let s = &*ptr;
+            if !s.click_through && !s.host.is_null() {
+                PostMessageW(s.host, STATUS_MENU, 0, 0);
+            }
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let s = &mut *ptr;
+            if !s.click_through && s.wheel_scroll && !s.host.is_null() {
+                let delta = ((w >> 16) as u16) as i16;
+                let steps = wheel_steps(&mut s.wheel_delta, delta, s.wheel_invert);
+                if steps != 0 {
+                    PostMessageW(s.host, STATUS_WHEEL, steps as isize as usize, 0);
+                }
+            }
+            0
+        }
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             let s = &*ptr;
@@ -557,6 +630,17 @@ mod tests {
         }
         // About 130 ms at 16 ms per frame.
         assert_eq!(frames, 8);
+    }
+    #[test]
+    fn wheel_steps_accumulates_fractional_deltas_and_respects_invert() {
+        let mut acc = 0;
+        assert_eq!(wheel_steps(&mut acc, 60, false), 0);
+        assert_eq!(wheel_steps(&mut acc, 60, false), -1);
+        assert_eq!(acc, 0);
+        assert_eq!(wheel_steps(&mut acc, -120, false), 1);
+        assert_eq!(wheel_steps(&mut acc, 240, true), 2);
+        assert_eq!(wheel_steps(&mut acc, -180, true), -1);
+        assert_eq!(acc, -60);
     }
     #[test]
     fn positions_respect_monitor_origin_and_offset() {

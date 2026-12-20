@@ -257,7 +257,7 @@ pub(super) fn update_caption_for(role: usize, settings: &Settings) {
     }
 }
 
-unsafe fn set_caption_icons(hwnd: HWND) {
+pub(super) unsafe fn set_caption_icons(hwnd: HWND) {
     let dpi = GetDpiForWindow(hwnd);
     if dpi == 0 {
         return;
