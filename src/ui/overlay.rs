@@ -85,24 +85,26 @@ pub fn accent_color(settings: &Settings, index: usize, name: &str) -> Option<u32
 }
 
 fn clamped_font_px(font_size_pt: f64, height: i32, scale_f: f64) -> i32 {
-    let v_pad = (4.0 * scale_f).round().max(2.0) as i32;
-    let max_px = ((height - v_pad * 2).max(8) as f64 / 1.15).floor().max(8.0) as i32;
     let desired = (font_size_pt * 96.0 / 72.0 * scale_f).round().max(1.0) as i32;
+    let max_px = ((height as f64) * 0.85)
+        .round()
+        .min((height - 2).max(1) as f64)
+        .max(1.0) as i32;
     desired.min(max_px)
 }
 
 fn bar_metrics(has_accent: bool, height: i32, scale_f: f64) -> (f64, f64, f64, f64, i32, i32) {
-    let right_pad = (10.0 * scale_f).round().max(4.0) as i32;
+    let right_pad = (8.0 * scale_f).round().max(4.0) as i32;
     if !has_accent {
         return (0.0, 0.0, 0.0, 0.0, right_pad, right_pad);
     }
-    let bar_x = (8.0 * scale_f).round().max(4.0);
-    let bar_w = (3.5 * scale_f).round().max(2.0);
-    let bar_gap = (8.0 * scale_f).round().max(4.0);
-    let bar_y = (6.0 * scale_f)
-        .round()
-        .max(3.0)
-        .min((height as f64 / 4.0).max(1.0));
+    let hf = height as f64;
+    let bar_x = (8.0 * scale_f).round().clamp(4.0, (hf * 0.5).max(4.0));
+    let bar_w = (3.0 * scale_f).round().clamp(2.0, (hf * 0.22).max(2.0));
+    let bar_gap = (6.0 * scale_f).round().max(4.0);
+    let bar_y = (hf * 0.16)
+        .clamp(2.0, 6.0 * scale_f)
+        .min(((hf - bar_w) * 0.5).max(1.0));
     let left_pad = (bar_x + bar_w + bar_gap).round() as i32;
     (bar_x, bar_y, bar_w, bar_gap, left_pad, right_pad)
 }
@@ -166,7 +168,7 @@ impl Appearance {
                 return (self.width as f64 * scale_f).round() as i32;
             }
             let font_px = clamped_font_px(self.font_size, height, scale_f);
-            let font = super::font(&self.font, font_px, label, ANTIALIASED_QUALITY);
+            let font = super::font(&self.font, font_px, label, CLEARTYPE_QUALITY);
             let old = SelectObject(dc, font);
             let mut extent = RECT {
                 left: 0,
@@ -331,7 +333,7 @@ fn render_dib(
             bottom: height,
         };
         let font_px = clamped_font_px(appearance.font_size, height, scale_f);
-        let font = super::font(&appearance.font, font_px, label, ANTIALIASED_QUALITY);
+        let font = super::font(&appearance.font, font_px, label, CLEARTYPE_QUALITY);
         super::text(
             dc,
             label,
@@ -1019,7 +1021,8 @@ mod tests {
         assert_eq!(hover_backoff_ms(false, false, false, 500), 200);
         assert_eq!(hover_backoff_ms(false, false, false, 3_000), 500);
         assert_eq!(hover_backoff_ms(false, false, false, 15_000), 1000);
-        assert!(clamped_font_px(24.0, 24, 1.0) <= 16);
+        assert_eq!(clamped_font_px(24.0, 24, 1.0), 20);
+        assert_eq!(clamped_font_px(12.0, 15, 1.0), 13);
         assert!(clamped_font_px(1.0, 40, 1.0) >= 1);
     }
     #[test]

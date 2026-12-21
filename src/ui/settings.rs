@@ -1072,7 +1072,7 @@ impl SettingsApp {
                 (
                     dimensions[1],
                     crate::i18n::text("height"),
-                    18.0_f64,
+                    12.0_f64,
                     1080.0_f64,
                 ),
             ] {
@@ -2025,28 +2025,65 @@ impl eframe::App for SettingsApp {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     for (id, label_key) in PAGES {
                         let selected = self.page == id;
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 34.0),
+                            egui::Sense::click(),
+                        );
+                        let key_activate = resp.has_focus()
+                            && ui.input(|i| {
+                                i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter)
+                            });
+                        let radius = egui::CornerRadius::same(6);
                         let fill = if selected {
                             if dark {
                                 egui::Color32::from_rgb(48, 48, 48)
                             } else {
                                 egui::Color32::from_rgb(225, 225, 225)
                             }
+                        } else if resp.hovered() {
+                            if dark {
+                                egui::Color32::from_rgb(40, 40, 40)
+                            } else {
+                                egui::Color32::from_rgb(232, 232, 232)
+                            }
                         } else {
                             egui::Color32::TRANSPARENT
                         };
-                        let btn = egui::Button::new(
-                            egui::RichText::new(crate::i18n::text(label_key)).size(14.0),
-                        )
-                        .fill(fill)
-                        .frame(selected)
-                        .corner_radius(egui::CornerRadius::same(6))
-                        .min_size(egui::vec2(ui.available_width(), 34.0));
-                        let resp = ui
-                            .with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                ui.add(btn)
-                            })
-                            .inner;
-                        if resp.clicked() {
+                        if fill != egui::Color32::TRANSPARENT {
+                            ui.painter().rect_filled(rect, radius, fill);
+                        }
+                        if selected {
+                            let pill = egui::Rect::from_center_size(
+                                egui::pos2(rect.left() + 3.0, rect.center().y),
+                                egui::vec2(3.0, 16.0),
+                            );
+                            ui.painter().rect_filled(
+                                pill,
+                                egui::CornerRadius::same(2),
+                                ui.visuals().selection.bg_fill,
+                            );
+                        }
+                        if resp.has_focus() {
+                            ui.painter().rect_stroke(
+                                rect,
+                                radius,
+                                egui::Stroke::new(1.5, ui.visuals().selection.bg_fill),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        let text_color = if selected {
+                            ui.visuals().strong_text_color()
+                        } else {
+                            ui.visuals().text_color()
+                        };
+                        ui.painter().text(
+                            egui::pos2(rect.left() + 14.0, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            crate::i18n::text(label_key),
+                            egui::FontId::proportional(14.0),
+                            text_color,
+                        );
+                        if resp.clicked() || key_activate {
                             self.pending_actions.push(Action::Page(id));
                         }
                     }
