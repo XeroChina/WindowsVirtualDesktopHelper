@@ -13,6 +13,7 @@ pub const PROFILES: &[Profile] = &[
         create_monitor: true,
         remove_slot: 11,
         rename_slot: Some(14),
+        wallpaper_slot: None,
     },
     Profile {
         name: "VirtualDesktopWin10",
@@ -25,6 +26,7 @@ pub const PROFILES: &[Profile] = &[
         create_monitor: false,
         remove_slot: 11,
         rename_slot: None,
+        wallpaper_slot: None,
     },
     Profile {
         name: "VirtualDesktopWin11_21H2",
@@ -37,6 +39,7 @@ pub const PROFILES: &[Profile] = &[
         create_monitor: true,
         remove_slot: 12,
         rename_slot: Some(15),
+        wallpaper_slot: Some(16),
     },
     Profile {
         name: "VirtualDesktopWin11_22H2",
@@ -49,6 +52,7 @@ pub const PROFILES: &[Profile] = &[
         create_monitor: true,
         remove_slot: 13,
         rename_slot: Some(16),
+        wallpaper_slot: Some(17),
     },
     Profile {
         name: "VirtualDesktopWin11_23H2",
@@ -61,6 +65,7 @@ pub const PROFILES: &[Profile] = &[
         create_monitor: true,
         remove_slot: 12,
         rename_slot: Some(15),
+        wallpaper_slot: Some(16),
     },
     Profile {
         name: "VirtualDesktopWin11_23H2_2921",
@@ -73,6 +78,7 @@ pub const PROFILES: &[Profile] = &[
         create_monitor: true,
         remove_slot: 12,
         rename_slot: Some(15),
+        wallpaper_slot: Some(16),
     },
     Profile {
         name: "VirtualDesktopWin11_Insider",
@@ -85,6 +91,7 @@ pub const PROFILES: &[Profile] = &[
         create_monitor: true,
         remove_slot: 13,
         rename_slot: Some(16),
+        wallpaper_slot: Some(17),
     },
     Profile {
         name: "VirtualDesktopWin11_Insider22631",
@@ -97,6 +104,7 @@ pub const PROFILES: &[Profile] = &[
         create_monitor: false,
         remove_slot: 13,
         rename_slot: Some(16),
+        wallpaper_slot: Some(17),
     },
     Profile {
         name: "VirtualDesktopWin11_Insider25314",
@@ -109,5 +117,6 @@ pub const PROFILES: &[Profile] = &[
         create_monitor: false,
         remove_slot: 13,
         rename_slot: Some(16),
+        wallpaper_slot: Some(17),
     },
 ];

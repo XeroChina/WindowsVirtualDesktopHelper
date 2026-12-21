@@ -33,6 +33,7 @@ pub struct Profile {
     pub create_monitor: bool,
     pub remove_slot: usize,
     pub rename_slot: Option<usize>,
+    pub wallpaper_slot: Option<usize>,
 }
 struct Com(Ptr, PhantomData<Rc<()>>);
 impl Com {
@@ -147,6 +148,18 @@ pub struct Desktop {
     pub name: String,
 }
 #[derive(Clone, Debug)]
+fn desktop_registry_key(id: u128) -> String {
+    let hex = format!("{id:032x}");
+    format!(
+        "{}\\Desktops\\{{{}-{}-{}-{}-{}}}",
+        registry::DESKTOPS,
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
+}
 pub struct Snapshot {
     pub desktops: Vec<Desktop>,
     pub current: usize,
@@ -338,16 +351,7 @@ impl DesktopManager {
         let mut desktops = Vec::new();
         for (i, d) in self.desktops()?.iter().enumerate() {
             let id = Self::id(d)?;
-            let hex = format!("{id:032x}");
-            let key = format!(
-                "{}\\Desktops\\{{{}-{}-{}-{}-{}}}",
-                registry::DESKTOPS,
-                &hex[..8],
-                &hex[8..12],
-                &hex[12..16],
-                &hex[16..20],
-                &hex[20..]
-            );
+            let key = desktop_registry_key(id);
             let name = registry::string(HKEY_CURRENT_USER, &key, "Name")
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| {
@@ -362,6 +366,26 @@ impl DesktopManager {
                 "current-desktop-changed-during-enumeration",
             ))?;
         Ok(Snapshot { desktops, current })
+    }
+    pub fn raw_desktops(&self) -> Result<(Vec<(String, Option<String>)>, usize), String> {
+        let current_id = Self::id(&self.current()?)?;
+        let mut entries = Vec::new();
+        let mut current = None;
+        for (i, d) in self.desktops()?.iter().enumerate() {
+            let id = Self::id(d)?;
+            if id == current_id {
+                current = Some(i);
+            }
+            let key = desktop_registry_key(id);
+            let name = registry::string(HKEY_CURRENT_USER, &key, "Name").unwrap_or_default();
+            let wallpaper = registry::string(HKEY_CURRENT_USER, &key, "Wallpaper")
+                .filter(|s| !s.is_empty());
+            entries.push((name, wallpaper));
+        }
+        let current = current.ok_or(crate::i18n::text(
+            "current-desktop-changed-during-enumeration",
+        ))?;
+        Ok((entries, current))
     }
     pub fn switch(&self, index: usize) -> Result<(), String> {
         let desktops = self.desktops()?;
@@ -493,6 +517,49 @@ impl DesktopManager {
             check(f(self.manager.0, desktop.0, hstring.raw))
         }
     }
+    pub fn set_desktop_name_or_default(&self, index: usize, name: &str) -> Result<(), String> {
+        if !name.trim().is_empty() {
+            return self.rename_desktop(index, name);
+        }
+        let slot = self
+            .profile
+            .rename_slot
+            .ok_or(crate::i18n::text("desktop-operation-unsupported"))?;
+        let desktops = self.desktops()?;
+        let desktop = desktops
+            .get(index)
+            .ok_or(crate::i18n::text("desktop-number-is-out-of-range"))?;
+        let key = desktop_registry_key(Self::id(desktop)?);
+        let existing = registry::string(HKEY_CURRENT_USER, &key, "Name").unwrap_or_default();
+        if existing.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            // A null HSTRING represents the empty string in WinRT ABI and clears the name.
+            let f: unsafe extern "system" fn(Ptr, Ptr, Ptr) -> i32 =
+                std::mem::transmute(self.manager.slot(slot));
+            check(f(self.manager.0, desktop.0, std::ptr::null_mut()))
+        }
+    }
+    pub fn can_set_wallpaper(&self) -> bool {
+        self.profile.wallpaper_slot.is_some()
+    }
+    pub fn set_desktop_wallpaper(&self, index: usize, path: &str) -> Result<(), String> {
+        let slot = self
+            .profile
+            .wallpaper_slot
+            .ok_or(crate::i18n::text("desktop-operation-unsupported"))?;
+        let desktops = self.desktops()?;
+        let desktop = desktops
+            .get(index)
+            .ok_or(crate::i18n::text("desktop-number-is-out-of-range"))?;
+        let hstring = HString::new(path)?;
+        unsafe {
+            let f: unsafe extern "system" fn(Ptr, Ptr, Ptr) -> i32 =
+                std::mem::transmute(self.manager.slot(slot));
+            check(f(self.manager.0, desktop.0, hstring.raw))
+        }
+    }
     pub fn remove_desktop(&self, index: usize) -> Result<(), String> {
         let desktops = self.desktops()?;
         if desktops.len() <= 1 {
@@ -559,6 +626,9 @@ mod tests {
             );
             if let Some(rename) = profile.rename_slot {
                 assert!(rename > profile.remove_slot, "{}", profile.name);
+            }
+            if let Some(wp) = profile.wallpaper_slot {
+                assert_eq!(Some(wp), profile.rename_slot.map(|r| r + 1), "{}", profile.name);
             }
         }
     }

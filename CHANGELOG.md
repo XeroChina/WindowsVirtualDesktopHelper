@@ -19,6 +19,7 @@
 * Choose the font family, style (Regular, Light, Bold, Italic, Bold Italic), and custom text size directly on the Desktop overlays page, with smoother debounced sliders and numeric inputs.
 * Significantly lower idle power and memory usage by replacing per-monitor 20 Hz hover timers with one adaptive host timer, hooking foreground focus events only when enabled, lazily loading only the active language catalog, caching tray icons, and updating the status label in place.
 * When click-through is turned off on the always-visible desktop label, left and right 25% edges show subtle dividers and chevrons and switch to the previous or next desktop on click, while double-clicking the middle opens a menu to send the active window to any desktop or a new one.
+* Back up and restore your virtual desktop setup (count, order, names, active desktop, and per-desktop wallpapers) from the desktop label's right-click menu or via `--backup-desktops` / `--restore-desktops` command-line flags. Backups are saved to `Data\desktops-backup.json` by default, and extra desktops are kept on restore unless `--prune` is passed.
 
 ## Changes
 * Add `it`, `ja` and `ko` Fluent catalogs (all 234 messages), declare them as MSIX resource languages, and support them in the screenshot script. Regional variants such as `it-CH`, `ja-JP` and `ko-KR` resolve to them.
@@ -44,6 +45,7 @@
 * Add `theme.status.autoWidth` (92 defaults total), multi-token font style parsing (`parse_font_spec` / `format_font_spec`), `EnumFontFamiliesExW` font picker and custom font size picker in `src/ui/settings.rs`, debounced sliders with numeric boxes, keyboard-accessible `toggle_switch`, cached theme/font/animation previews in `src/ui/tray_preview.rs`, and dark-mode styling + 128-char limit + localized validation messages in `src/ui/rename_dialog.rs`.
 * Add 12 localization keys across all nine `.ftl` catalogs (285 messages each).
 * Add interactive horizontal click zones (`STATUS_PREV`, `STATUS_NEXT`, `STATUS_MOVE_MENU`) with SDF chevrons, inset dividers, hover highlights, `IDC_HAND` side cursors, and `CS_DBLCLKS` in `src/ui/overlay.rs`. Add `App::status_move_menu` and `window_title` in `src/app.rs` reusing `foreground_movable_window` and the follow setting, plus 4 localization keys across all nine `.ftl` catalogs (289 messages each).
+* Add zero-dependency JSON backup/restore module `src/backup.rs`, CLI flags (`--backup-desktops`, `--restore-desktops`, optional path and `--prune`) with `AttachConsole`, `wallpaper_slot` and `set_desktop_name_or_default` in `src/platform/desktop.rs` / `src/platform/profiles.rs`, backup/restore entries in `App::status_menu`, and 7 localization keys across all nine `.ftl` catalogs (296 messages each).
 
 ## Fixes
 * Smooth uneven edges on tray numbers, initials, and arrows at Windows display scaling levels.

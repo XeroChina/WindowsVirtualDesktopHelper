@@ -245,19 +245,22 @@ impl App {
         let _ = self.refresh();
         Ok(idx)
     }
-    fn show_pin_feedback(&mut self, pinned: bool) {
+    fn show_brief_feedback(&mut self, text: &str) {
         if self.settings.bool("feature.showDesktopSwitchOverlay") {
-            let text = crate::i18n::text(if pinned {
-                "pinned-to-all-desktops"
-            } else {
-                "unpinned-from-all-desktops"
-            });
             let duration = self
                 .settings
                 .int("feature.showDesktopSwitchOverlay.duration") as u32;
             self.overlay
                 .show(&self.settings, text, false, Some(duration));
         }
+    }
+    fn show_pin_feedback(&mut self, pinned: bool) {
+        let text = crate::i18n::text(if pinned {
+            "pinned-to-all-desktops"
+        } else {
+            "unpinned-from-all-desktops"
+        });
+        self.show_brief_feedback(text);
     }
     fn execute(&mut self, action: Action) {
         if self.refresh().is_err() {
@@ -566,6 +569,21 @@ impl App {
             5,
             wide(crate::i18n::text("pin-window-to-all-desktops")).as_ptr(),
         );
+        let connected = self.connection.manager().is_some();
+        let can_restore = connected && crate::backup::default_path_exists();
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        AppendMenuW(
+            menu,
+            MF_STRING | if connected { 0 } else { MF_GRAYED },
+            6,
+            wide(crate::i18n::text("backup-desktops")).as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING | if can_restore { 0 } else { MF_GRAYED },
+            7,
+            wide(crate::i18n::text("restore-desktops")).as_ptr(),
+        );
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(
             menu,
@@ -642,6 +660,57 @@ impl App {
                 match result {
                     Ok(()) => {
                         let _ = self.refresh();
+                    }
+                    Err(e) => platform::report(&e),
+                }
+            }
+            6 => {
+                let result = (|| {
+                    let path = crate::backup::default_path()?;
+                    let manager = self.connection.manager().ok_or_else(|| {
+                        crate::i18n::text("desktop-connection-is-unavailable").to_string()
+                    })?;
+                    let backup = crate::backup::backup_to(manager, &path)?;
+                    platform::log(&format!(
+                        "Backed up {} desktops to {}",
+                        backup.desktops.len(),
+                        path.display()
+                    ));
+                    Ok::<_, String>(backup.desktops.len())
+                })();
+                match result {
+                    Ok(count) => {
+                        let msg =
+                            crate::i18n::format("desktops-backed-up", &[("count", count.into())]);
+                        self.show_brief_feedback(&msg);
+                    }
+                    Err(e) => platform::report(&e),
+                }
+            }
+            7 => {
+                let result = (|| {
+                    let path = crate::backup::default_path()?;
+                    let backup = crate::backup::load_from_file(&path)?;
+                    let manager = self.connection.manager().ok_or_else(|| {
+                        crate::i18n::text("desktop-connection-is-unavailable").to_string()
+                    })?;
+                    let summary = crate::backup::restore(manager, &backup, false)?;
+                    platform::log(&format!(
+                        "Restored {} desktops from {} (created={}, wp_ok={}, wp_skip={})",
+                        summary.total,
+                        path.display(),
+                        summary.created,
+                        summary.wallpaper_applied,
+                        summary.wallpaper_skipped
+                    ));
+                    Ok::<_, String>(summary.total)
+                })();
+                match result {
+                    Ok(count) => {
+                        let _ = self.refresh();
+                        let msg =
+                            crate::i18n::format("desktops-restored", &[("count", count.into())]);
+                        self.show_brief_feedback(&msg);
                     }
                     Err(e) => platform::report(&e),
                 }
