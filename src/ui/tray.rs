@@ -29,6 +29,7 @@ pub struct Tray {
     hwnd: HWND,
     icons: Vec<CachedIcon>,
     identity_scope: String,
+    force_sync: bool,
 }
 impl Tray {
     pub fn new(hwnd: HWND) -> Self {
@@ -40,7 +41,11 @@ impl Tray {
                 .to_string_lossy()
                 .replace('/', "\\")
                 .to_lowercase(),
+            force_sync: false,
         }
+    }
+    pub fn invalidate(&mut self) {
+        self.force_sync = true;
     }
     pub fn clear(&mut self) {
         for entry in self.icons.drain(..) {
@@ -71,6 +76,7 @@ impl Tray {
         mut notify: impl FnMut(NOTIFY_ICON_MESSAGE, &NOTIFYICONDATAW) -> bool,
     ) -> bool {
         let mut previous = std::mem::take(&mut self.icons);
+        let force = self.force_sync;
         let icons = recovery_icon_specs(s, snap, connected);
         let metrics = metrics();
         let mut complete = true;
@@ -90,7 +96,7 @@ impl Tray {
                 .position(|entry| entry.id == id)
                 .map(|i| previous.remove(i));
             if let Some(cached) = old.as_ref() {
-                if cached.key == key && cached.tip == tip {
+                if !force && cached.key == key && cached.tip == tip {
                     self.icons.push(old.unwrap());
                     continue;
                 }
@@ -138,6 +144,9 @@ impl Tray {
                 notify(NIM_DELETE, &data);
                 DestroyIcon(entry.icon);
             }
+        }
+        if complete {
+            self.force_sync = false;
         }
         complete
     }
@@ -699,6 +708,7 @@ mod tests {
             5
         );
         registered.clear(); // Explorer lost every icon while COM remains down.
+        tray.invalidate();
         let mut restored_tips = Vec::new();
         assert!(
             tray.update_with(&settings, &snap, false, |operation, data| {

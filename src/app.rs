@@ -220,6 +220,7 @@ impl App {
     fn reconnect(&mut self) {
         self.connection.restart();
         self.tray_retry.reset();
+        self.tray.invalidate();
         // Restore Settings/Retry/Exit access before making any COM calls.
         self.update_ui();
         let _ = self.refresh();
