@@ -650,6 +650,143 @@ impl App {
             _ => {}
         }
     }
+    unsafe fn status_move_menu(&mut self) {
+        // Capture the user's active window before focusing the host for TrackPopupMenu.
+        let active_win = foreground_movable_window();
+        let _ = self.refresh();
+        let win_desktop_idx = active_win
+            .and_then(|h| self.connection.manager()?.window_desktop(h).ok())
+            .and_then(|id| self.snapshot.desktops.iter().position(|d| d.id == id));
+        let menu = CreatePopupMenu();
+        let header = match active_win {
+            Some(h) => {
+                let title = window_title(h);
+                if title.is_empty() {
+                    crate::i18n::text("send-window-to-desktop").to_string()
+                } else {
+                    crate::i18n::format("send-named-window-to-desktop", &[("title", title.into())])
+                }
+            }
+            None => crate::i18n::text("no-active-window-to-move").to_string(),
+        };
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide(&header).as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        for (i, d) in self.snapshot.desktops.iter().enumerate() {
+            let flags = MF_STRING
+                | if active_win.is_none() {
+                    MF_GRAYED
+                } else if win_desktop_idx == Some(i) {
+                    MF_CHECKED | MF_GRAYED
+                } else {
+                    0
+                };
+            let label = format!("{}. {}", i + 1, d.name);
+            AppendMenuW(menu, flags, 100 + i, wide(&label).as_ptr());
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        let can_create = active_win.is_some() && self.connection.manager().is_some();
+        AppendMenuW(
+            menu,
+            MF_STRING | if can_create { 0 } else { MF_GRAYED },
+            1,
+            wide(crate::i18n::text("send-to-new-desktop")).as_ptr(),
+        );
+        let mut pt = std::mem::zeroed();
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(self.hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_LEFTBUTTON,
+            pt.x,
+            pt.y,
+            0,
+            self.hwnd,
+            std::ptr::null(),
+        ) as usize;
+        DestroyMenu(menu);
+        PostMessageW(self.hwnd, WM_NULL, 0, 0);
+        let Some(target_hwnd) = active_win else {
+            return;
+        };
+        if cmd == 0 {
+            SetForegroundWindow(target_hwnd);
+            return;
+        }
+        let follow = self
+            .settings
+            .bool("feature.useHotKeyToMoveWindowToDesktopNumber.follow");
+        match cmd {
+            n if n >= 100 => {
+                let idx = n - 100;
+                let result = self
+                    .connection
+                    .manager()
+                    .ok_or_else(|| {
+                        crate::i18n::text("desktop-connection-is-unavailable").to_string()
+                    })
+                    .and_then(|m| {
+                        m.move_window_to_desktop(target_hwnd, idx)?;
+                        if follow {
+                            m.switch(idx)?;
+                        }
+                        Ok(())
+                    });
+                if let Err(e) = result {
+                    platform::log(&e);
+                }
+                let _ = self.refresh();
+            }
+            1 => {
+                let result: Result<(), String> = (|| {
+                    let new_id = self
+                        .connection
+                        .manager()
+                        .ok_or_else(|| {
+                            crate::i18n::text("desktop-connection-is-unavailable").to_string()
+                        })
+                        .and_then(DesktopManager::create_desktop)?;
+                    self.refresh()?;
+                    let idx = self
+                        .snapshot
+                        .desktops
+                        .iter()
+                        .position(|d| d.id == new_id)
+                        .or_else(|| self.snapshot.desktops.len().checked_sub(1))
+                        .ok_or_else(|| {
+                            crate::i18n::text("invalid-virtual-desktop-count").to_string()
+                        })?;
+                    if let Some(m) = self.connection.manager() {
+                        m.move_window_to_desktop(target_hwnd, idx)?;
+                        if follow {
+                            m.switch(idx)?;
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = result {
+                    platform::report(&e);
+                }
+                let _ = self.refresh();
+            }
+            _ => {}
+        }
+    }
+}
+unsafe fn window_title(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    if len <= 0 {
+        return String::new();
+    }
+    let raw = String::from_utf16_lossy(&buf[..len as usize]);
+    let trimmed = raw.trim();
+    let mut chars = trimmed.chars();
+    let clipped: String = chars.by_ref().take(36).collect();
+    if chars.next().is_some() {
+        format!("{clipped}…")
+    } else {
+        clipped
+    }
 }
 unsafe fn foreground_movable_window() -> Option<HWND> {
     let hwnd = GetForegroundWindow();
@@ -858,6 +995,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isiz
                 ..=0x8004
                     | ui::overlay::STATUS_MENU
                     | ui::overlay::STATUS_WHEEL
+                    | ui::overlay::STATUS_PREV
+                    | ui::overlay::STATUS_NEXT
+                    | ui::overlay::STATUS_MOVE_MENU
                     | WM_HOTKEY
                     | WM_SETTINGCHANGE
                     | WM_THEMECHANGED
@@ -1015,6 +1155,18 @@ unsafe fn dispatch(app: &mut App, hwnd: HWND, msg: u32, w: usize, l: isize) -> i
         }
         ui::overlay::STATUS_MENU => {
             app.status_menu();
+            0
+        }
+        ui::overlay::STATUS_PREV => {
+            app.execute(Action::Backward);
+            0
+        }
+        ui::overlay::STATUS_NEXT => {
+            app.execute(Action::Forward);
+            0
+        }
+        ui::overlay::STATUS_MOVE_MENU => {
+            app.status_move_menu();
             0
         }
         ui::overlay::STATUS_WHEEL => {

@@ -4,8 +4,14 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Dwm::*, Gdi::*},
     System::LibraryLoader::GetModuleHandleW,
-    UI::{HiDpi::*, WindowsAndMessaging::*},
+    UI::{
+        HiDpi::*,
+        Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
+        WindowsAndMessaging::*,
+    },
 };
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 /// Fades the alpha toward its goal at roughly 60 frames per second.
 const FADE_TIMER: usize = 1;
@@ -17,6 +23,12 @@ const FADE_STEP: u8 = 20;
 pub const STATUS_MENU: u32 = WM_APP + 40;
 /// Posted to the host window with signed desktop-switch steps in `wParam`.
 pub const STATUS_WHEEL: u32 = WM_APP + 41;
+/// Posted to the host window when the user clicks the left zone of an interactive status label.
+pub const STATUS_PREV: u32 = WM_APP + 42;
+/// Posted to the host window when the user clicks the right zone of an interactive status label.
+pub const STATUS_NEXT: u32 = WM_APP + 43;
+/// Posted to the host window when the user double-clicks the center of an interactive status label.
+pub const STATUS_MOVE_MENU: u32 = WM_APP + 44;
 
 const HOVER_ACTIVE_MS: u32 = 50;
 const HOVER_MOVED_MS: u32 = 200;
@@ -27,6 +39,7 @@ const HOVER_PROXIMITY_PX: i32 = 96;
 static REGISTER_CLASS: Once = Once::new();
 
 /// One appearance model for real overlay windows and the Settings preview.
+#[derive(Clone)]
 pub struct Appearance {
     pub width: i32,
     pub height: i32,
@@ -41,6 +54,26 @@ pub struct Appearance {
     pub radius: i32,
     pub border: bool,
     pub auto_width: bool,
+    pub interactive_zones: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HitZone {
+    Left,
+    Center,
+    Right,
+}
+
+fn hit_zone(x: i32, width: i32) -> HitZone {
+    if width <= 0 {
+        HitZone::Center
+    } else if x * 4 < width {
+        HitZone::Left
+    } else if x * 4 >= width * 3 {
+        HitZone::Right
+    } else {
+        HitZone::Center
+    }
 }
 
 pub fn format_status_label(
@@ -93,20 +126,65 @@ fn clamped_font_px(font_size_pt: f64, height: i32, scale_f: f64) -> i32 {
     desired.min(max_px)
 }
 
-fn bar_metrics(has_accent: bool, height: i32, scale_f: f64) -> (f64, f64, f64, f64, i32, i32) {
-    let right_pad = (8.0 * scale_f).round().max(4.0) as i32;
-    if !has_accent {
-        return (0.0, 0.0, 0.0, 0.0, right_pad, right_pad);
-    }
+struct ZoneMetrics {
+    bar_x: f64,
+    bar_y: f64,
+    bar_w: f64,
+    left_pad: i32,
+    right_pad: i32,
+    chev_half_h: f64,
+    chev_half_w: f64,
+    left_chev_x: f64,
+    right_chev_inset: f64,
+}
+
+fn zone_metrics(
+    has_accent: bool,
+    interactive_zones: bool,
+    height: i32,
+    scale_f: f64,
+) -> ZoneMetrics {
     let hf = height as f64;
-    let bar_x = (8.0 * scale_f).round().clamp(4.0, (hf * 0.5).max(4.0));
-    let bar_w = (3.0 * scale_f).round().clamp(2.0, (hf * 0.22).max(2.0));
-    let bar_gap = (6.0 * scale_f).round().max(4.0);
-    let bar_y = (hf * 0.16)
-        .clamp(2.0, 6.0 * scale_f)
-        .min(((hf - bar_w) * 0.5).max(1.0));
-    let left_pad = (bar_x + bar_w + bar_gap).round() as i32;
-    (bar_x, bar_y, bar_w, bar_gap, left_pad, right_pad)
+    let right_pad_base = (8.0 * scale_f).round().max(4.0) as i32;
+    let (bar_x, bar_y, bar_w, left_pad_base) = if has_accent {
+        let bx = (8.0 * scale_f).round().clamp(4.0, (hf * 0.5).max(4.0));
+        let bw = (3.0 * scale_f).round().clamp(2.0, (hf * 0.22).max(2.0));
+        let bg = (6.0 * scale_f).round().max(4.0);
+        let by = (hf * 0.16)
+            .clamp(2.0, 6.0 * scale_f)
+            .min(((hf - bw) * 0.5).max(1.0));
+        (bx, by, bw, (bx + bw + bg).round() as i32)
+    } else {
+        (0.0, 0.0, 0.0, right_pad_base)
+    };
+    let chev_half_h = (hf * 0.20).clamp(2.4, 5.5 * scale_f);
+    let chev_half_w = chev_half_h * 0.55;
+    let left_chev_x = if has_accent {
+        bar_x + bar_w + (6.0 * scale_f).max(4.0) + chev_half_w
+    } else {
+        (10.0 * scale_f).max(6.0) + chev_half_w
+    };
+    let right_chev_inset = (10.0 * scale_f).max(6.0) + chev_half_w;
+    let (left_pad, right_pad) = if interactive_zones {
+        let gap = (6.0 * scale_f).max(4.0);
+        (
+            (left_chev_x + chev_half_w + gap).round() as i32,
+            (right_chev_inset + chev_half_w + gap).round() as i32,
+        )
+    } else {
+        (left_pad_base, right_pad_base)
+    };
+    ZoneMetrics {
+        bar_x,
+        bar_y,
+        bar_w,
+        left_pad,
+        right_pad,
+        chev_half_h,
+        chev_half_w,
+        left_chev_x,
+        right_chev_inset,
+    }
 }
 
 impl Appearance {
@@ -151,6 +229,8 @@ impl Appearance {
             },
             border: settings.bool(&format!("{section}.border")),
             auto_width: status && settings.bool("theme.status.autoWidth"),
+            interactive_zones: status
+                && !settings.bool("feature.showDesktopStatusOverlay.clickThrough"),
         }
     }
     pub fn for_desktop(settings: &Settings, status: bool, index: usize, name: &str) -> Self {
@@ -187,10 +267,14 @@ impl Appearance {
             SelectObject(dc, old);
             DeleteObject(font);
             DeleteDC(dc);
-            let (_, _, _, _, left_pad, right_pad) =
-                bar_metrics(self.accent.is_some(), height, scale_f);
+            let zm = zone_metrics(
+                self.accent.is_some(),
+                self.interactive_zones,
+                height,
+                scale_f,
+            );
             let extra = (4.0 * scale_f).round() as i32;
-            extent.right + left_pad + right_pad + extra
+            extent.right + zm.left_pad + zm.right_pad + extra
         }
     }
     pub fn bounds(&self, work: RECT, dpi: u32) -> RECT {
@@ -278,6 +362,40 @@ fn colorref_to_rgb(c: u32) -> (f64, f64, f64) {
     )
 }
 
+fn segment_dist(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let pax = px - ax;
+    let pay = py - ay;
+    let bax = bx - ax;
+    let bay = by - ay;
+    let denom = bax * bax + bay * bay;
+    let h = if denom > 0.0 {
+        ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (pax - bax * h).hypot(pay - bay * h)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chevron_coverage(
+    px: f64,
+    py: f64,
+    cx: f64,
+    cy: f64,
+    half_w: f64,
+    half_h: f64,
+    half_stroke: f64,
+    right: bool,
+) -> f64 {
+    let dir = if right { 1.0 } else { -1.0 };
+    let tip_x = cx + dir * half_w;
+    let end_x = cx - dir * half_w;
+    let d1 = segment_dist(px, py, end_x, cy - half_h, tip_x, cy);
+    let d2 = segment_dist(px, py, tip_x, cy, end_x, cy + half_h);
+    let dist = d1.min(d2) - half_stroke;
+    (0.5 - dist).clamp(0.0, 1.0)
+}
+
 fn render_dib(
     appearance: &Appearance,
     label: &str,
@@ -285,6 +403,7 @@ fn render_dib(
     height: i32,
     scale_f: f64,
     base_alpha: u8,
+    hover_zone: Option<HitZone>,
 ) -> Option<(DibSurface, *mut u32)> {
     unsafe {
         let dc = CreateCompatibleDC(std::ptr::null_mut());
@@ -322,10 +441,14 @@ fn render_dib(
         };
         super::fill(dc, &full, appearance.bg);
 
-        let (bar_x, bar_y, bar_w, _, left_pad, right_pad) =
-            bar_metrics(appearance.accent.is_some(), height, scale_f);
-        let text_left = left_pad.min(width);
-        let text_right = (width - right_pad).max(text_left);
+        let zm = zone_metrics(
+            appearance.accent.is_some(),
+            appearance.interactive_zones,
+            height,
+            scale_f,
+        );
+        let text_left = zm.left_pad.min(width);
+        let text_right = (width - zm.right_pad).max(text_left);
         let text_rect = RECT {
             left: text_left,
             top: 0,
@@ -354,9 +477,37 @@ fn render_dib(
         let stroke = scale_f.round().max(1.0);
         let (fg_r, fg_g, fg_b) = colorref_to_rgb(appearance.fg);
         let accent_rgb = appearance.accent.map(colorref_to_rgb);
-        let bar_h = (hf - bar_y * 2.0).max(bar_w);
-        let bar_r = bar_w * 0.5;
+        let bar_h = (hf - zm.bar_y * 2.0).max(zm.bar_w);
+        let bar_r = zm.bar_w * 0.5;
         let inner_r = (radius - stroke).max(0.0);
+        let left_edge = wf * 0.25;
+        let right_edge = wf * 0.75;
+        let div_top = (hf * 0.20).clamp(2.0, 8.0 * scale_f);
+        let left_cx = zm.left_chev_x.min(left_edge - zm.chev_half_w - 2.0);
+        let right_cx = (wf - zm.right_chev_inset).max(right_edge + zm.chev_half_w + 2.0);
+        let cy = hf * 0.5;
+        let half_stroke = (0.65 * scale_f).clamp(0.55, 1.0);
+        let show_chevrons = appearance.interactive_zones && wf >= 64.0;
+        let left_chev_alpha = if hover_zone == Some(HitZone::Left) {
+            0.95
+        } else {
+            0.42
+        };
+        let right_chev_alpha = if hover_zone == Some(HitZone::Right) {
+            0.95
+        } else {
+            0.42
+        };
+        let left_div_alpha = if matches!(hover_zone, Some(HitZone::Left | HitZone::Center)) {
+            0.28
+        } else {
+            0.18
+        };
+        let right_div_alpha = if matches!(hover_zone, Some(HitZone::Right | HitZone::Center)) {
+            0.28
+        } else {
+            0.18
+        };
 
         for (i, slot) in pixels.iter_mut().enumerate() {
             let x = (i as i32 % width) as f64 + 0.5;
@@ -375,6 +526,69 @@ fn render_dib(
             let mut g = ((src >> 8) & 255) as f64;
             let mut b = (src & 255) as f64;
 
+            if appearance.interactive_zones {
+                let tint = if x < left_edge {
+                    if hover_zone == Some(HitZone::Left) {
+                        0.20
+                    } else {
+                        0.07
+                    }
+                } else if x >= right_edge {
+                    if hover_zone == Some(HitZone::Right) {
+                        0.20
+                    } else {
+                        0.07
+                    }
+                } else if hover_zone == Some(HitZone::Center) {
+                    0.06
+                } else {
+                    0.0
+                };
+                if tint > 0.0 {
+                    r = r * (1.0 - tint) + fg_r * tint;
+                    g = g * (1.0 - tint) + fg_g * tint;
+                    b = b * (1.0 - tint) + fg_b * tint;
+                }
+                if y >= div_top && y <= hf - div_top {
+                    let dl = (1.0 - (x - left_edge).abs()).clamp(0.0, 1.0);
+                    let dr = (1.0 - (x - right_edge).abs()).clamp(0.0, 1.0);
+                    let div_a = (dl * left_div_alpha).max(dr * right_div_alpha);
+                    if div_a > 0.0 {
+                        r = r * (1.0 - div_a) + fg_r * div_a;
+                        g = g * (1.0 - div_a) + fg_g * div_a;
+                        b = b * (1.0 - div_a) + fg_b * div_a;
+                    }
+                }
+                if show_chevrons {
+                    let lc = chevron_coverage(
+                        x,
+                        y,
+                        left_cx,
+                        cy,
+                        zm.chev_half_w,
+                        zm.chev_half_h,
+                        half_stroke,
+                        false,
+                    ) * left_chev_alpha;
+                    let rc = chevron_coverage(
+                        x,
+                        y,
+                        right_cx,
+                        cy,
+                        zm.chev_half_w,
+                        zm.chev_half_h,
+                        half_stroke,
+                        true,
+                    ) * right_chev_alpha;
+                    let cov = lc.max(rc);
+                    if cov > 0.0 {
+                        r = r * (1.0 - cov) + fg_r * cov;
+                        g = g * (1.0 - cov) + fg_g * cov;
+                        b = b * (1.0 - cov) + fg_b * cov;
+                    }
+                }
+            }
+
             if appearance.border {
                 let inner_dist =
                     rounded_rect_sdf(x, y, stroke, stroke, wf - stroke, hf - stroke, inner_r);
@@ -386,8 +600,15 @@ fn render_dib(
                 }
             }
             if let Some((ar, ag, ab)) = accent_rgb {
-                let bar_cov =
-                    rounded_rect_coverage(x, y, bar_x, bar_y, bar_x + bar_w, bar_y + bar_h, bar_r);
+                let bar_cov = rounded_rect_coverage(
+                    x,
+                    y,
+                    zm.bar_x,
+                    zm.bar_y,
+                    zm.bar_x + zm.bar_w,
+                    zm.bar_y + bar_h,
+                    bar_r,
+                );
                 if bar_cov > 0.0 {
                     r = r * (1.0 - bar_cov) + ar * bar_cov;
                     g = g * (1.0 - bar_cov) + ag * bar_cov;
@@ -420,6 +641,7 @@ pub fn preview_pixels(
         height,
         scale_f,
         appearance.opacity,
+        None,
     ) else {
         return vec![0; (width * height) as usize];
     };
@@ -634,14 +856,24 @@ impl Overlays {
                     }
                     let bounds = appearance.bounds_for_label(r, dpi, label);
                     let (w, h) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
+                    let scale_f = dpi as f64 / 96.0;
+                    let hover_zone =
+                        if !click_through && has_cursor && PtInRect(&bounds, cursor) != 0 {
+                            Some(hit_zone(cursor.x - bounds.left, w))
+                        } else {
+                            None
+                        };
                     let Some((surface, _)) =
-                        render_dib(&appearance, label, w, h, dpi as f64 / 96.0, 255)
+                        render_dib(&appearance, label, w, h, scale_f, 255, hover_zone)
                     else {
                         updated = false;
                         break;
                     };
                     let st = &mut *ptr;
                     st.surface = surface;
+                    st.appearance = appearance.clone();
+                    st.label = label.to_string();
+                    st.scale_f = scale_f;
                     st.bounds = bounds;
                     st.pos = POINT {
                         x: bounds.left,
@@ -650,6 +882,7 @@ impl Overlays {
                     st.size = SIZE { cx: w, cy: h };
                     st.target = appearance.opacity;
                     st.hover_fade = hover_fade;
+                    st.hover_zone = hover_zone;
                     st.wheel_invert = wheel_invert;
                     st.hovered = hover_fade && has_cursor && PtInRect(&bounds, cursor) != 0;
                     if st.hovered {
@@ -674,8 +907,10 @@ impl Overlays {
             let class = wide("WVDH.Overlay");
             REGISTER_CLASS.call_once(|| {
                 let wc = WNDCLASSW {
+                    style: CS_DBLCLKS,
                     lpfnWndProc: Some(proc),
                     hInstance: instance,
+                    hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
                     lpszClassName: class.as_ptr(),
                     ..std::mem::zeroed()
                 };
@@ -690,8 +925,14 @@ impl Overlays {
                     bounds.right - bounds.left,
                     bounds.bottom - bounds.top,
                 );
+                let scale_f = *dpi as f64 / 96.0;
+                let hover_zone = if !click_through && has_cursor && PtInRect(&bounds, cursor) != 0 {
+                    Some(hit_zone(cursor.x - bounds.left, w))
+                } else {
+                    None
+                };
                 let Some((surface, _)) =
-                    render_dib(&appearance, label, w, h, *dpi as f64 / 96.0, 255)
+                    render_dib(&appearance, label, w, h, scale_f, 255, hover_zone)
                 else {
                     continue;
                 };
@@ -700,6 +941,9 @@ impl Overlays {
                 let hovered = hover_fade && has_cursor && PtInRect(&bounds, cursor) != 0;
                 let state = Box::new(State {
                     surface,
+                    appearance: appearance.clone(),
+                    label: label.to_string(),
+                    scale_f,
                     bounds,
                     pos: POINT { x, y },
                     size: SIZE { cx: w, cy: h },
@@ -709,6 +953,8 @@ impl Overlays {
                     click_through,
                     hover_fade,
                     hovered,
+                    hover_zone,
+                    tracking_leave: false,
                     wheel_scroll,
                     wheel_invert,
                     wheel_delta: 0,
@@ -773,6 +1019,9 @@ impl Drop for Overlays {
 
 struct State {
     surface: DibSurface,
+    appearance: Appearance,
+    label: String,
+    scale_f: f64,
     bounds: RECT,
     pos: POINT,
     size: SIZE,
@@ -782,6 +1031,8 @@ struct State {
     click_through: bool,
     hover_fade: bool,
     hovered: bool,
+    hover_zone: Option<HitZone>,
+    tracking_leave: bool,
     wheel_scroll: bool,
     wheel_invert: bool,
     wheel_delta: i32,
@@ -850,6 +1101,25 @@ fn wheel_steps(acc: &mut i32, delta: i16, invert: bool) -> i32 {
     }
 }
 
+unsafe fn set_hover_zone(hwnd: HWND, s: &mut State, zone: Option<HitZone>) {
+    if zone == s.hover_zone {
+        return;
+    }
+    s.hover_zone = zone;
+    if let Some((surface, _)) = render_dib(
+        &s.appearance,
+        &s.label,
+        s.size.cx,
+        s.size.cy,
+        s.scale_f,
+        255,
+        s.hover_zone,
+    ) {
+        s.surface = surface;
+        present(hwnd, s);
+    }
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
     if msg == WM_NCCREATE {
         let cs = &*(l as *const CREATESTRUCTW);
@@ -869,6 +1139,80 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isiz
             }
         }
         WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
+        WM_SETCURSOR => {
+            let s = &*ptr;
+            if (l as u16) as u32 == HTCLIENT && !s.click_through {
+                let cursor_id = if matches!(s.hover_zone, Some(HitZone::Left | HitZone::Right)) {
+                    IDC_HAND
+                } else {
+                    IDC_ARROW
+                };
+                SetCursor(LoadCursorW(std::ptr::null_mut(), cursor_id));
+                1
+            } else {
+                DefWindowProcW(hwnd, msg, w, l)
+            }
+        }
+        WM_MOUSEMOVE => {
+            let s = &mut *ptr;
+            if !s.click_through {
+                let x = (l as u16) as i16 as i32;
+                set_hover_zone(hwnd, s, Some(hit_zone(x, s.size.cx)));
+                if !s.tracking_leave {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    if TrackMouseEvent(&mut tme) != 0 {
+                        s.tracking_leave = true;
+                    }
+                }
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            let s = &mut *ptr;
+            s.tracking_leave = false;
+            set_hover_zone(hwnd, s, None);
+            0
+        }
+        WM_LBUTTONUP => {
+            let s = &*ptr;
+            if !s.click_through && !s.host.is_null() {
+                let x = (l as u16) as i16 as i32;
+                let y = ((l >> 16) as u16) as i16 as i32;
+                if 0 <= x && x < s.size.cx && 0 <= y && y < s.size.cy {
+                    match hit_zone(x, s.size.cx) {
+                        HitZone::Left => {
+                            PostMessageW(s.host, STATUS_PREV, 0, 0);
+                        }
+                        HitZone::Right => {
+                            PostMessageW(s.host, STATUS_NEXT, 0, 0);
+                        }
+                        HitZone::Center => {}
+                    }
+                }
+            }
+            0
+        }
+        WM_LBUTTONDBLCLK => {
+            let s = &*ptr;
+            if !s.click_through && !s.host.is_null() {
+                let x = (l as u16) as i16 as i32;
+                let y = ((l >> 16) as u16) as i16 as i32;
+                if 0 <= x
+                    && x < s.size.cx
+                    && 0 <= y
+                    && y < s.size.cy
+                    && hit_zone(x, s.size.cx) == HitZone::Center
+                {
+                    PostMessageW(s.host, STATUS_MOVE_MENU, 0, 0);
+                }
+            }
+            0
+        }
         WM_RBUTTONUP => {
             let s = &*ptr;
             if !s.click_through && !s.host.is_null() {
@@ -1050,5 +1394,41 @@ mod tests {
         assert_eq!(scale(100, 144), 150);
         assert_eq!(scale(40, 192), 80);
         assert_eq!(position(r, 250, 40, 5000, "bottomright"), (-1920, -100));
+    }
+    #[test]
+    fn hit_zone_splits_left_center_right_quarters() {
+        assert_eq!(hit_zone(0, 100), HitZone::Left);
+        assert_eq!(hit_zone(24, 100), HitZone::Left);
+        assert_eq!(hit_zone(25, 100), HitZone::Center);
+        assert_eq!(hit_zone(74, 100), HitZone::Center);
+        assert_eq!(hit_zone(75, 100), HitZone::Right);
+        assert_eq!(hit_zone(99, 100), HitZone::Right);
+        assert_eq!(hit_zone(0, 0), HitZone::Center);
+        assert_eq!(hit_zone(5, -10), HitZone::Center);
+    }
+    #[test]
+    fn interactive_zones_tint_sides_without_changing_click_through() {
+        let mut s = Settings {
+            config: Default::default(),
+            arguments: Default::default(),
+            path: Default::default(),
+        };
+        s.set("feature.showDesktopStatusOverlay.translucent", "false");
+        s.set("theme.status.roundedCorners", "false");
+        s.set("theme.status.border", "false");
+        s.set("theme.status.accentBar", "false");
+        s.set("feature.showDesktopStatusOverlay.clickThrough", "true");
+        let passive = Appearance::new(&s, true);
+        let passive_px = preview_pixels(&passive, "", 120, 32, 1.0);
+        assert_eq!(passive_px[16 * 120 + 4] & 0xffffff, 0x000000);
+        assert_eq!(passive_px[16 * 120 + 60] & 0xffffff, 0x000000);
+
+        s.set("feature.showDesktopStatusOverlay.clickThrough", "false");
+        let interactive = Appearance::new(&s, true);
+        assert!(interactive.interactive_zones);
+        let interactive_px = preview_pixels(&interactive, "", 120, 32, 1.0);
+        assert!((interactive_px[16 * 120 + 4] & 0xff) > 0);
+        assert_eq!(interactive_px[16 * 120 + 60] & 0xffffff, 0x000000);
+        assert!((interactive_px[16 * 120 + 115] & 0xff) > 0);
     }
 }

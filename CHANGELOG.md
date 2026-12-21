@@ -18,6 +18,7 @@
 * Desktop labels now render with smooth anti-aliased rounded corners, an inset rounded accent bar, safe text padding, automatic font-size clamping at compact heights, and an optional "Fit width to text" mode.
 * Choose the font family, style (Regular, Light, Bold, Italic, Bold Italic), and custom text size directly on the Desktop overlays page, with smoother debounced sliders and numeric inputs.
 * Significantly lower idle power and memory usage by replacing per-monitor 20 Hz hover timers with one adaptive host timer, hooking foreground focus events only when enabled, lazily loading only the active language catalog, caching tray icons, and updating the status label in place.
+* When click-through is turned off on the always-visible desktop label, left and right 25% edges show subtle dividers and chevrons and switch to the previous or next desktop on click, while double-clicking the middle opens a menu to send the active window to any desktop or a new one.
 
 ## Changes
 * Add `it`, `ja` and `ko` Fluent catalogs (all 234 messages), declare them as MSIX resource languages, and support them in the screenshot script. Regional variants such as `it-CH`, `ja-JP` and `ko-KR` resolve to them.
@@ -42,6 +43,7 @@
 * Lazily parse embedded Fluent catalogs in `src/i18n.rs` / `src/i18n/catalogs.rs` instead of eagerly holding duplicate parsed copies of all nine locales. Cache tray `HICON`s and tooltips in `src/ui/tray.rs` to skip redundant redraws/`NIM_MODIFY`, and replace linear font shrinking in `rasterize()` with binary search.
 * Add `theme.status.autoWidth` (92 defaults total), multi-token font style parsing (`parse_font_spec` / `format_font_spec`), `EnumFontFamiliesExW` font picker and custom font size picker in `src/ui/settings.rs`, debounced sliders with numeric boxes, keyboard-accessible `toggle_switch`, cached theme/font/animation previews in `src/ui/tray_preview.rs`, and dark-mode styling + 128-char limit + localized validation messages in `src/ui/rename_dialog.rs`.
 * Add 12 localization keys across all nine `.ftl` catalogs (285 messages each).
+* Add interactive horizontal click zones (`STATUS_PREV`, `STATUS_NEXT`, `STATUS_MOVE_MENU`) with SDF chevrons, inset dividers, hover highlights, `IDC_HAND` side cursors, and `CS_DBLCLKS` in `src/ui/overlay.rs`. Add `App::status_move_menu` and `window_title` in `src/app.rs` reusing `foreground_movable_window` and the follow setting, plus 4 localization keys across all nine `.ftl` catalogs (289 messages each).
 
 ## Fixes
 * Smooth uneven edges on tray numbers, initials, and arrows at Windows display scaling levels.
