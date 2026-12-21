@@ -1,8 +1,5 @@
 use crate::{platform::wide, settings::Settings};
-use std::{
-    sync::Once,
-    time::Instant,
-};
+use std::{sync::Once, time::Instant};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Dwm::*, Gdi::*},
@@ -89,9 +86,7 @@ pub fn accent_color(settings: &Settings, index: usize, name: &str) -> Option<u32
 
 fn clamped_font_px(font_size_pt: f64, height: i32, scale_f: f64) -> i32 {
     let v_pad = (4.0 * scale_f).round().max(2.0) as i32;
-    let max_px = ((height - v_pad * 2).max(8) as f64 / 1.15)
-        .floor()
-        .max(8.0) as i32;
+    let max_px = ((height - v_pad * 2).max(8) as f64 / 1.15).floor().max(8.0) as i32;
     let desired = (font_size_pt * 96.0 / 72.0 * scale_f).round().max(1.0) as i32;
     desired.min(max_px)
 }
@@ -274,7 +269,11 @@ impl Drop for DibSurface {
 }
 
 fn colorref_to_rgb(c: u32) -> (f64, f64, f64) {
-    ((c & 255) as f64, ((c >> 8) & 255) as f64, ((c >> 16) & 255) as f64)
+    (
+        (c & 255) as f64,
+        ((c >> 8) & 255) as f64,
+        ((c >> 16) & 255) as f64,
+    )
 }
 
 fn render_dib(
@@ -412,9 +411,14 @@ pub fn preview_pixels(
     height: i32,
     scale_f: f64,
 ) -> Vec<u32> {
-    let Some((_surface, bits)) =
-        render_dib(appearance, label, width, height, scale_f, appearance.opacity)
-    else {
+    let Some((_surface, bits)) = render_dib(
+        appearance,
+        label,
+        width,
+        height,
+        scale_f,
+        appearance.opacity,
+    ) else {
         return vec![0; (width * height) as usize];
     };
     unsafe { std::slice::from_raw_parts(bits, (width * height) as usize).to_vec() }

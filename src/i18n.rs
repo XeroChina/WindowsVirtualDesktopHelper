@@ -26,8 +26,7 @@ impl Catalog {
     fn loaded(&self) -> &LoadedCatalog {
         self.loaded.get_or_init(|| {
             let source = self.embedded_source.expect("embedded catalog source");
-            catalogs::parse_loaded(&self.locale, source)
-                .expect("validated embedded catalog")
+            catalogs::parse_loaded(&self.locale, source).expect("validated embedded catalog")
         })
     }
     fn is_loaded(&self) -> bool {

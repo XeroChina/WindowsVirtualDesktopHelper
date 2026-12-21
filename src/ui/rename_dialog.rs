@@ -181,9 +181,8 @@ fn apply_dark_theme(hwnd: HWND) {
         return;
     }
     unsafe {
-        let module = windows_sys::Win32::System::LibraryLoader::LoadLibraryW(
-            wide("uxtheme.dll").as_ptr(),
-        );
+        let module =
+            windows_sys::Win32::System::LibraryLoader::LoadLibraryW(wide("uxtheme.dll").as_ptr());
         if module.is_null() {
             return;
         }

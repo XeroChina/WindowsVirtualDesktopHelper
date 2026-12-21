@@ -291,11 +291,21 @@ mod tests {
         assert_eq!(de.loaded().plain["general"], "Config German");
         assert_eq!(de.loaded().plain["width"], "Breite");
         assert_eq!(
-            catalogs.iter().find(|c| c.locale == "eo").unwrap().loaded().plain["general"],
+            catalogs
+                .iter()
+                .find(|c| c.locale == "eo")
+                .unwrap()
+                .loaded()
+                .plain["general"],
             "Ĝenerala"
         );
         assert_eq!(
-            catalogs.iter().find(|c| c.locale == "fr").unwrap().loaded().plain["general"],
+            catalogs
+                .iter()
+                .find(|c| c.locale == "fr")
+                .unwrap()
+                .loaded()
+                .plain["general"],
             "Général"
         );
     }

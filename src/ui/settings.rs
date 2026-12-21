@@ -1063,8 +1063,18 @@ impl SettingsApp {
         });
         if selected == 3 {
             for (key, title, minimum, maximum) in [
-                (dimensions[0], crate::i18n::text("width"), 40.0_f64, 1920.0_f64),
-                (dimensions[1], crate::i18n::text("height"), 18.0_f64, 1080.0_f64),
+                (
+                    dimensions[0],
+                    crate::i18n::text("width"),
+                    40.0_f64,
+                    1920.0_f64,
+                ),
+                (
+                    dimensions[1],
+                    crate::i18n::text("height"),
+                    18.0_f64,
+                    1080.0_f64,
+                ),
             ] {
                 let mut value = self
                     .edits
@@ -2032,10 +2042,9 @@ impl eframe::App for SettingsApp {
                         .corner_radius(egui::CornerRadius::same(6))
                         .min_size(egui::vec2(ui.available_width(), 34.0));
                         let resp = ui
-                            .with_layout(
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| ui.add(btn),
-                            )
+                            .with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(btn)
+                            })
                             .inner;
                         if resp.clicked() {
                             self.pending_actions.push(Action::Page(id));
