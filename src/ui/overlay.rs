@@ -463,7 +463,7 @@ fn rect_near_point(r: &RECT, pt: POINT, pad: i32) -> bool {
     pt.x >= r.left - pad && pt.x <= r.right + pad && pt.y >= r.top - pad && pt.y <= r.bottom + pad
 }
 
-type LayoutSig = (bool, bool, bool, bool, Vec<(RECT, u32)>);
+type LayoutSig = (bool, bool, bool, bool, Vec<([i32; 4], u32)>);
 
 pub struct Overlays {
     windows: Vec<HWND>,
@@ -488,10 +488,9 @@ impl Overlays {
         }
     }
     pub fn with_host(host: HWND) -> Self {
-        Self {
-            host,
-            ..Self::new()
-        }
+        let mut overlays = Self::new();
+        overlays.host = host;
+        overlays
     }
     pub fn needs_hover_timer(&self) -> bool {
         self.hover_fade && !self.windows.is_empty()
@@ -608,13 +607,11 @@ impl Overlays {
                 }
             }
 
-            let sig = (
-                status,
-                click_through,
-                hover_fade,
-                wheel_scroll,
-                monitors.clone(),
-            );
+            let monitor_sig = monitors
+                .iter()
+                .map(|&(r, dpi)| ([r.left, r.top, r.right, r.bottom], dpi))
+                .collect::<Vec<_>>();
+            let sig = (status, click_through, hover_fade, wheel_scroll, monitor_sig);
             let mut cursor = POINT { x: 0, y: 0 };
             let has_cursor = GetCursorPos(&mut cursor) != 0;
 

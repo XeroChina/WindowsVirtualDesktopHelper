@@ -289,7 +289,7 @@ pub unsafe fn open_url(hwnd: HWND, url: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::fallback_fonts;
+    use super::{fallback_fonts, format_font_spec, parse_font_spec};
     #[test]
     fn font_spec_parses_combined_styles_and_formats_cleanly() {
         assert_eq!(parse_font_spec("Segoe UI"), ("Segoe UI", ""));
