@@ -39,10 +39,7 @@ pub struct RestoreSummary {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CliCommand {
     Backup(Option<PathBuf>),
-    Restore {
-        path: Option<PathBuf>,
-        prune: bool,
-    },
+    Restore { path: Option<PathBuf>, prune: bool },
 }
 
 pub fn default_path() -> Result<PathBuf, String> {
@@ -422,8 +419,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        let raw = std::str::from_utf8(&self.src[start..self.pos])
-            .map_err(|e| e.to_string())?;
+        let raw = std::str::from_utf8(&self.src[start..self.pos]).map_err(|e| e.to_string())?;
         raw.parse::<u64>()
             .map(Json::Number)
             .map_err(|_| format!("invalid integer '{raw}' at byte {start}"))
@@ -472,8 +468,8 @@ impl<'a> Parser<'a> {
                             if !(0xDC00..=0xDFFF).contains(&low) {
                                 return Err("invalid low surrogate".to_string());
                             }
-                            let cp = 0x10000
-                                + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            let cp =
+                                0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
                             let ch = char::from_u32(cp)
                                 .ok_or_else(|| "invalid unicode scalar".to_string())?;
                             out.push(ch);
@@ -544,9 +540,8 @@ impl<'a> Parser<'a> {
 }
 
 pub fn from_json(input: &str) -> Result<DesktopBackup, String> {
-    let parse_err = |err: String| {
-        crate::i18n::format("desktop-backup-invalid", &[("error", err.into())])
-    };
+    let parse_err =
+        |err: String| crate::i18n::format("desktop-backup-invalid", &[("error", err.into())]);
     let mut parser = Parser::new(input);
     let root = parser.parse_value().map_err(parse_err)?;
     parser.skip_ws();
@@ -677,10 +672,8 @@ mod tests {
             })
         );
 
-        assert!(parse_cli_args([
-            "--backup-desktops".into(),
-            "--restore-desktops".into(),
-        ])
-        .is_err());
+        assert!(
+            parse_cli_args(["--backup-desktops".into(), "--restore-desktops".into(),]).is_err()
+        );
     }
 }

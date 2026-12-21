@@ -378,8 +378,8 @@ impl DesktopManager {
             }
             let key = desktop_registry_key(id);
             let name = registry::string(HKEY_CURRENT_USER, &key, "Name").unwrap_or_default();
-            let wallpaper = registry::string(HKEY_CURRENT_USER, &key, "Wallpaper")
-                .filter(|s| !s.is_empty());
+            let wallpaper =
+                registry::string(HKEY_CURRENT_USER, &key, "Wallpaper").filter(|s| !s.is_empty());
             entries.push((name, wallpaper));
         }
         let current = current.ok_or(crate::i18n::text(
@@ -628,7 +628,12 @@ mod tests {
                 assert!(rename > profile.remove_slot, "{}", profile.name);
             }
             if let Some(wp) = profile.wallpaper_slot {
-                assert_eq!(Some(wp), profile.rename_slot.map(|r| r + 1), "{}", profile.name);
+                assert_eq!(
+                    Some(wp),
+                    profile.rename_slot.map(|r| r + 1),
+                    "{}",
+                    profile.name
+                );
             }
         }
     }
