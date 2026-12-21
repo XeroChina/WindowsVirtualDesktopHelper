@@ -159,6 +159,7 @@ fn desktop_registry_key(id: u128) -> String {
         &hex[20..]
     )
 }
+pub type RawDesktopEntry = (String, Option<String>);
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub desktops: Vec<Desktop>,
@@ -367,7 +368,7 @@ impl DesktopManager {
             ))?;
         Ok(Snapshot { desktops, current })
     }
-    pub fn raw_desktops(&self) -> Result<(Vec<(String, Option<String>)>, usize), String> {
+    pub fn raw_desktops(&self) -> Result<(Vec<RawDesktopEntry>, usize), String> {
         let current_id = Self::id(&self.current()?)?;
         let mut entries = Vec::new();
         let mut current = None;

@@ -338,7 +338,7 @@ pub fn to_json(backup: &DesktopBackup) -> String {
 #[derive(Debug)]
 enum Json {
     Null,
-    Bool(bool),
+    Bool,
     Number(u64),
     String(String),
     Array(Vec<Json>),
@@ -389,8 +389,8 @@ impl<'a> Parser<'a> {
             Some(b'{') => self.parse_object(),
             Some(b'[') => self.parse_array(),
             Some(b'"') => self.parse_string().map(Json::String),
-            Some(b't') => self.parse_lit(b"true", Json::Bool(true)),
-            Some(b'f') => self.parse_lit(b"false", Json::Bool(false)),
+            Some(b't') => self.parse_lit(b"true", Json::Bool),
+            Some(b'f') => self.parse_lit(b"false", Json::Bool),
             Some(b'n') => self.parse_lit(b"null", Json::Null),
             Some(b'0'..=b'9') | Some(b'-') => self.parse_number(),
             Some(b) => Err(format!("unexpected '{}' at byte {}", b as char, self.pos)),
