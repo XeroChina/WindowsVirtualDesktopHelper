@@ -29,6 +29,7 @@ impl Catalog {
             catalogs::parse_loaded(&self.locale, source).expect("validated embedded catalog")
         })
     }
+    #[cfg(test)]
     fn is_loaded(&self) -> bool {
         self.loaded.get().is_some()
     }
