@@ -104,7 +104,8 @@ If Explorer restarts or its desktop service is temporarily unavailable, the help
 | theme.status.overlayFG.dark | ``"white"`` |  |
 | theme.status.overlayBG.light | ``"black"`` |  |
 | theme.status.overlayFG.light | ``"white"`` |  |
-| theme.status.accentBar | ``false`` | Show a colored bar along the left edge of the always-visible desktop label for each desktop. |
+| theme.status.autoWidth | ``false`` | Automatically fit the always-visible desktop label width to its text (clamped to the monitor work area). |
+| theme.status.accentBar | ``false`` | Show an inset rounded colored bar along the left edge of the always-visible desktop label for each desktop. |
 | theme.status.accentColors | ``"#0078d4, #107c10, #d83b01, #8764b8, #008272, #c239b3, #ffb900, #e81123"`` | Comma- or semicolon-separated palette colors (named or `#rgb`/`#rrggbb`), with optional overrides like `2=#ff5500, Work=green`. |
 | feature.showSplashScreen | ``true`` | If enabled, a splash screen is shown on startup of the app. Overlays must be enabled. |
 | feature.showSplashScreen.duration | ``2000`` | Splash duration in milliseconds. |
@@ -128,7 +129,7 @@ If Explorer restarts or its desktop service is temporarily unavailable, the help
 | feature.showDesktopStatusOverlay.clickThrough | ``true`` | If enabled, clicks pass through the always-visible desktop label. Turn off to right-click for desktop actions (switch, new, rename, delete) or scroll the mouse wheel to switch desktops. |
 | feature.showDesktopStatusOverlay.wheelScroll | ``true`` | When click-through is off, scroll the mouse wheel over the always-visible label to switch desktops. |
 | feature.showDesktopStatusOverlay.wheelInvert | ``false`` | Reverses the scroll wheel switching direction on the always-visible label. |
-| feature.showDesktopStatusOverlay.showCount | ``false`` | Prefix the always-visible desktop label with the current and total desktop count (e.g. `2/5 Work`). |
+| feature.showDesktopStatusOverlay.showCount | ``false`` | Prefix the always-visible desktop label with the current and total desktop count (e.g. `2/5 · Work`). |
 | feature.useHotKeyToJumpToDesktopNumber | ``false`` |  |
 | feature.useHotKeyToJumpToDesktopNumber.useDigits | ``true`` | If enabled, the Jump To Desktop feature registers the Keyboard digits |
 | feature.useHotKeyToJumpToDesktopNumber.useNumpadDigits | ``true`` | If enabled, the Jump To Desktop feature registers the Numpad digits |

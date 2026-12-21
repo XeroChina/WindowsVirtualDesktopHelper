@@ -58,23 +58,97 @@ pub fn parse_color(s: &str) -> Option<u32> {
 pub fn color(s: &str, default: u32) -> u32 {
     parse_color(s).unwrap_or(default)
 }
+pub fn parse_font_spec(spec: &str) -> (&str, &'static str) {
+    let mut parts = spec.split(',').map(str::trim);
+    let family = parts.next().unwrap_or("");
+    let (mut light, mut bold, mut italic) = (false, false, false);
+    for token in parts {
+        for word in token.split_whitespace() {
+            if word.eq_ignore_ascii_case("light") {
+                light = true;
+            } else if word.eq_ignore_ascii_case("bold") {
+                bold = true;
+            } else if word.eq_ignore_ascii_case("italic") {
+                italic = true;
+            }
+        }
+    }
+    let style = match (bold, italic, light) {
+        (true, true, _) => "bold-italic",
+        (true, false, _) => "bold",
+        (false, true, _) => "italic",
+        (false, false, true) => "light",
+        _ => "",
+    };
+    (family, style)
+}
+pub fn format_font_spec(family: &str, style: &str) -> String {
+    let family = family.trim();
+    match style {
+        "light" => format!("{family}, Light"),
+        "bold" => format!("{family}, Bold"),
+        "italic" => format!("{family}, Italic"),
+        "bold-italic" => format!("{family}, Bold, Italic"),
+        _ => family.to_string(),
+    }
+}
+pub fn installed_font_families() -> Vec<String> {
+    use std::collections::BTreeSet;
+    unsafe extern "system" fn callback(
+        lf: *const LOGFONTW,
+        _: *const TEXTMETRICW,
+        _: u32,
+        data: isize,
+    ) -> i32 {
+        let lf = &*lf;
+        let len = lf
+            .lfFaceName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(lf.lfFaceName.len());
+        if len > 0 {
+            let name = String::from_utf16_lossy(&lf.lfFaceName[..len]);
+            if !name.starts_with('@') {
+                (*(data as *mut BTreeSet<String>)).insert(name);
+            }
+        }
+        1
+    }
+    let mut names = BTreeSet::<String>::new();
+    unsafe {
+        let dc = GetDC(std::ptr::null_mut());
+        if !dc.is_null() {
+            let mut lf: LOGFONTW = std::mem::zeroed();
+            lf.lfCharSet = DEFAULT_CHARSET as u8;
+            EnumFontFamiliesExW(
+                dc,
+                &lf,
+                Some(callback),
+                (&mut names as *mut BTreeSet<String>) as isize,
+                0,
+            );
+            ReleaseDC(std::ptr::null_mut(), dc);
+        }
+    }
+    let mut list: Vec<String> = names.into_iter().collect();
+    list.sort_by_key(|a| a.to_lowercase());
+    list
+}
 unsafe fn create_font(name: &str, size: i32, quality: u8) -> HFONT {
-    let parts: Vec<_> = name.split(',').map(str::trim).collect();
+    let (family, style) = parse_font_spec(name);
+    let weight = match style {
+        "bold" | "bold-italic" => 700,
+        "light" => 300,
+        _ => 400,
+    };
+    let italic = u32::from(matches!(style, "italic" | "bold-italic"));
     CreateFontW(
         -size,
         0,
         0,
         0,
-        if parts.get(1).is_some_and(|s| s.eq_ignore_ascii_case("bold")) {
-            700
-        } else {
-            400
-        },
-        u32::from(
-            parts
-                .get(1)
-                .is_some_and(|s| s.eq_ignore_ascii_case("italic")),
-        ),
+        weight,
+        italic,
         0,
         0,
         DEFAULT_CHARSET as u32,
@@ -82,7 +156,7 @@ unsafe fn create_font(name: &str, size: i32, quality: u8) -> HFONT {
         CLIP_DEFAULT_PRECIS as u32,
         quality as u32,
         DEFAULT_PITCH as u32,
-        wide(parts[0]).as_ptr(),
+        wide(family).as_ptr(),
     )
 }
 /// Installed Windows script fonts to try, in order. Chinese, Japanese and Korean
@@ -216,6 +290,27 @@ pub unsafe fn open_url(hwnd: HWND, url: &str) {
 #[cfg(test)]
 mod tests {
     use super::fallback_fonts;
+    #[test]
+    fn font_spec_parses_combined_styles_and_formats_cleanly() {
+        assert_eq!(parse_font_spec("Segoe UI"), ("Segoe UI", ""));
+        assert_eq!(parse_font_spec("Segoe UI, Light"), ("Segoe UI", "light"));
+        assert_eq!(parse_font_spec("Segoe UI, Bold"), ("Segoe UI", "bold"));
+        assert_eq!(parse_font_spec("Segoe UI, Italic"), ("Segoe UI", "italic"));
+        assert_eq!(
+            parse_font_spec("Segoe UI, Bold, Italic"),
+            ("Segoe UI", "bold-italic")
+        );
+        assert_eq!(
+            parse_font_spec("Segoe UI, Bold Italic"),
+            ("Segoe UI", "bold-italic")
+        );
+        assert_eq!(format_font_spec("Segoe UI", ""), "Segoe UI");
+        assert_eq!(format_font_spec("Segoe UI", "light"), "Segoe UI, Light");
+        assert_eq!(
+            format_font_spec("Segoe UI", "bold-italic"),
+            "Segoe UI, Bold, Italic"
+        );
+    }
     #[test]
     fn fallback_fonts_prefer_the_app_language_script() {
         // Each language's font moves to the front; the rest keep their order.

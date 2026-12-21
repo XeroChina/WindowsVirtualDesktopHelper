@@ -18,6 +18,7 @@ const ES_AUTOHSCROLL_STYLE: u32 = 0x0080;
 const BS_PUSHBUTTON_STYLE: u32 = 0x0000;
 const BS_DEFPUSHBUTTON_STYLE: u32 = 0x0001;
 const EM_SETSEL_MSG: u32 = 0x00b1;
+const EM_LIMITTEXT_MSG: u32 = 0x00c5;
 const DIALOG_W: i32 = 380;
 const DIALOG_H: i32 = 148;
 
@@ -175,6 +176,29 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isiz
     }
 }
 
+fn apply_dark_theme(hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        let module = windows_sys::Win32::System::LibraryLoader::LoadLibraryW(
+            wide("uxtheme.dll").as_ptr(),
+        );
+        if module.is_null() {
+            return;
+        }
+        if let Some(proc) = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+            module,
+            c"SetWindowTheme".as_ptr().cast(),
+        ) {
+            let set_theme: unsafe extern "system" fn(HWND, *const u16, *const u16) -> i32 =
+                std::mem::transmute(proc);
+            set_theme(hwnd, wide("DarkMode_Explorer").as_ptr(), std::ptr::null());
+        }
+        FreeLibrary(module);
+    }
+}
+
 pub fn prompt(current: &str, dark: bool) -> Option<String> {
     unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
@@ -211,10 +235,11 @@ pub fn prompt(current: &str, dark: bool) -> Option<String> {
             (0x00f3f3f3, 0x00ffffff, 0x001a1a1a)
         };
         let prompt_text = crate::i18n::text("rename-desktop-prompt");
+        let fallback_sample = format!("{prompt_text}{current}");
         let font = super::font(
             "Segoe UI",
             (10.0 * dpi as f64 / 72.0).round() as i32,
-            prompt_text,
+            &fallback_sample,
             CLEARTYPE_QUALITY,
         );
         let done = Rc::new(Cell::new(false));
@@ -321,6 +346,12 @@ pub fn prompt(current: &str, dark: bool) -> Option<String> {
                 SendMessageW(ctrl, WM_SETFONT, font_handle as usize, 1);
             }
         }
+        if dark {
+            apply_dark_theme(ok_btn);
+            apply_dark_theme(cancel_btn);
+            apply_dark_theme(edit);
+        }
+        SendMessageW(edit, EM_LIMITTEXT_MSG, 128, 0);
         ShowWindow(hwnd, SW_SHOWNORMAL);
         SetForegroundWindow(hwnd);
         SetFocus(edit);

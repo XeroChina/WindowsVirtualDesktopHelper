@@ -18,13 +18,14 @@ use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::{
     Foundation::*,
     System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::*},
-    UI::{Accessibility::*, Controls::*, HiDpi::*, WindowsAndMessaging::*},
+    UI::{Accessibility::*, HiDpi::*, WindowsAndMessaging::*},
 };
 thread_local! { static PENDING: RefCell<Vec<(u32,usize,isize)>> = const { RefCell::new(Vec::new()) }; }
 static HOST: AtomicIsize = AtomicIsize::new(0);
 const FOCUS: u32 = 0x8002;
 const CONNECTION_RETRY: usize = 7;
 const TRAY_RETRY: usize = 8;
+const HOVER_TIMER: usize = 9;
 struct Apartment;
 impl Drop for Apartment {
     fn drop(&mut self) {
@@ -92,6 +93,9 @@ struct App {
     taskbar: u32,
     focused: HashMap<u128, HWND>,
     tray_retry: RetryTimer,
+    focus_hook: Option<Hook>,
+    hover_timer_ms: u32,
+    env_sig: (bool, u32, i32),
 }
 impl App {
     fn refresh(&mut self) -> Result<(), String> {
@@ -162,6 +166,44 @@ impl App {
             );
         } else {
             self.status.clear();
+        }
+        self.sync_hover_timer();
+        let m = ui::tray::metrics();
+        self.env_sig = (m.dark, m.dpi, m.size);
+    }
+    fn sync_hover_timer(&mut self) {
+        unsafe {
+            if self.status.needs_hover_timer() {
+                if self.hover_timer_ms == 0 {
+                    self.hover_timer_ms = 50;
+                    SetTimer(self.hwnd, HOVER_TIMER, self.hover_timer_ms, None);
+                }
+            } else if self.hover_timer_ms != 0 {
+                KillTimer(self.hwnd, HOVER_TIMER);
+                self.hover_timer_ms = 0;
+            }
+        }
+    }
+    fn sync_focus_hook(&mut self) {
+        let want = self.settings.bool("feature.restorePreviousWindowFocus");
+        if want && self.focus_hook.is_none() {
+            unsafe {
+                let handle = SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    std::ptr::null_mut(),
+                    Some(foreground),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                );
+                if !handle.is_null() {
+                    self.focus_hook = Some(Hook(handle));
+                }
+            }
+        } else if !want {
+            self.focus_hook = None;
+            self.focused.clear();
         }
     }
     fn update_tray(&mut self) {
@@ -407,6 +449,7 @@ impl App {
         }
         crate::i18n::configure(s.get("general.language"));
         self.settings = s;
+        self.sync_focus_hook();
         let _ = self.refresh();
         self.update_ui();
         Ok(())
@@ -674,11 +717,6 @@ pub fn run() -> Result<(), String> {
             );
         }
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let controls = INITCOMMONCONTROLSEX {
-            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_STANDARD_CLASSES,
-        };
-        InitCommonControlsEx(&controls);
         let instance = GetModuleHandleW(std::ptr::null());
         let class = wide("WVDH.Host");
         let wc = WNDCLASSW {
@@ -734,23 +772,21 @@ pub fn run() -> Result<(), String> {
             taskbar,
             focused: HashMap::new(),
             tray_retry: RetryTimer::new(hwnd, TRAY_RETRY),
+            focus_hook: None,
+            hover_timer_ms: 0,
+            env_sig: {
+                let m = ui::tray::metrics();
+                (m.dark, m.dpi, m.size)
+            },
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&*app as *const RefCell<App>) as _);
         HOST.store(hwnd as isize, Ordering::Release);
-        let hook = Hook(SetWinEventHook(
-            EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_FOREGROUND,
-            std::ptr::null_mut(),
-            Some(foreground),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        ));
         let mut app_ref = app.borrow_mut();
         let app_state = &mut *app_ref;
 
         app_state.register_hotkeys();
-        app_state.update_ui();
+        app_state.sync_focus_hook();
+        // Refresh connects and updates the tray/overlays once without flashing '?'.
         let _ = app_state.refresh();
         if app_state.settings.bool("feature.showSplashScreen")
             && app_state.settings.bool("feature.showDesktopSwitchOverlay")
@@ -787,7 +823,6 @@ pub fn run() -> Result<(), String> {
             DispatchMessageW(&message);
         }
         HOST.store(0, Ordering::Release);
-        drop(hook);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         drop(app);
         DestroyWindow(hwnd);
@@ -869,8 +904,12 @@ unsafe fn dispatch(app: &mut App, hwnd: HWND, msg: u32, w: usize, l: isize) -> i
                     && (GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW) == 0
                 {
                     let mut name = [0u16; 128];
-                    GetClassNameW(h, name.as_mut_ptr(), 128);
-                    let name = String::from_utf16_lossy(&name);
+                    let len = GetClassNameW(h, name.as_mut_ptr(), name.len() as i32);
+                    let name = if len > 0 {
+                        String::from_utf16_lossy(&name[..len as usize])
+                    } else {
+                        String::new()
+                    };
                     if !name.starts_with("Shell_")
                         && !name.starts_with("Progman")
                         && !name.starts_with("WorkerW")
@@ -990,12 +1029,29 @@ unsafe fn dispatch(app: &mut App, hwnd: HWND, msg: u32, w: usize, l: isize) -> i
             }
             0
         }
-        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DISPLAYCHANGE => {
+        WM_SETTINGCHANGE => {
+            let m = ui::tray::metrics();
+            let sig = (m.dark, m.dpi, m.size);
+            if sig != app.env_sig {
+                app.update_ui();
+            }
+            0
+        }
+        WM_THEMECHANGED | WM_DISPLAYCHANGE => {
             app.update_ui();
             0
         }
         WM_TIMER => {
-            if app.connection.retry_due(w) {
+            if w == HOVER_TIMER {
+                let next_ms = app.status.poll_hover();
+                if next_ms == 0 {
+                    KillTimer(hwnd, HOVER_TIMER);
+                    app.hover_timer_ms = 0;
+                } else if next_ms != app.hover_timer_ms {
+                    app.hover_timer_ms = next_ms;
+                    SetTimer(hwnd, HOVER_TIMER, next_ms, None);
+                }
+            } else if app.connection.retry_due(w) {
                 let _ = app.refresh();
             } else if app.tray_retry.due(w) {
                 app.update_tray();

@@ -33,8 +33,7 @@ pub enum Refresh {
 
 struct OverlayLayer {
     rect_norm: egui::Rect,
-    image: egui::ColorImage,
-    texture: Option<egui::TextureHandle>,
+    texture: egui::TextureHandle,
 }
 
 struct MonitorLayout {
@@ -49,6 +48,8 @@ pub struct Preview {
     icon_images: Vec<(u32, egui::ColorImage)>,
     icon_textures: Vec<(u32, egui::TextureHandle)>,
     overlay_cache: Vec<OverlayLayer>,
+    anim_cache: Option<(bool, Vec<egui::ColorImage>)>,
+    layout: MonitorLayout,
     textures_dirty: bool,
     desktop_cache_dirty: bool,
     metrics: tray::Metrics,
@@ -62,6 +63,8 @@ impl Preview {
             icon_images: Vec::new(),
             icon_textures: Vec::new(),
             overlay_cache: Vec::new(),
+            anim_cache: None,
+            layout: monitor_layout(),
             textures_dirty: true,
             desktop_cache_dirty: true,
             metrics: tray::metrics(),
@@ -86,6 +89,7 @@ impl Preview {
     }
     pub fn render(&mut self, settings: &Settings) {
         self.metrics = tray::metrics();
+        self.layout = monitor_layout();
         self.icon_images = self
             .snapshot
             .as_ref()
@@ -103,6 +107,7 @@ impl Preview {
             })
             .unwrap_or_default();
         self.icon_images.sort_by_key(|(id, _)| preview_order(*id));
+        self.anim_cache = Some(self.build_animation_input(settings));
         self.textures_dirty = true;
         self.desktop_cache_dirty = true;
     }
@@ -165,16 +170,31 @@ impl Preview {
             };
             appearance.width = (appearance.width as f64 * DETAIL_SCALE).round() as i32;
             appearance.height = (appearance.height as f64 * DETAIL_SCALE).round() as i32;
+            appearance.offset = (appearance.offset as f64 * DETAIL_SCALE).round() as i32;
             appearance.radius = (appearance.radius as f64 * DETAIL_SCALE).round() as i32;
             appearance.font_size *= DETAIL_SCALE;
-            let bounds = appearance.bounds(layout.work, self.metrics.dpi);
-            let w = (((bounds.right - bounds.left) as f64 * raster_scale).round() as i32).max(1);
-            let h = (((bounds.bottom - bounds.top) as f64 * raster_scale).round() as i32).max(1);
             let label = if status {
                 super::overlay::format_status_label(settings, idx, total, name)
             } else {
                 name.to_string()
             };
+            let bounds = if status && appearance.auto_width {
+                let h = ((appearance.height as f64 * self.metrics.dpi as f64 + 48.0) / 96.0) as i32;
+                let h = h.min(layout.work.bottom - layout.work.top).max(1);
+                let measured =
+                    appearance.measure_width(&label, self.metrics.dpi, h, DETAIL_SCALE * dpi_scale);
+                appearance.width = (measured as f64 / (DETAIL_SCALE * dpi_scale)).round() as i32;
+                let old_auto = appearance.auto_width;
+                appearance.auto_width = false;
+                appearance.width = (appearance.width as f64 * DETAIL_SCALE).round() as i32;
+                let b = appearance.bounds(layout.work, self.metrics.dpi);
+                appearance.auto_width = old_auto;
+                b
+            } else {
+                appearance.bounds(layout.work, self.metrics.dpi)
+            };
+            let w = (((bounds.right - bounds.left) as f64 * raster_scale).round() as i32).max(1);
+            let h = (((bounds.bottom - bounds.top) as f64 * raster_scale).round() as i32).max(1);
             let pixels =
                 super::overlay::preview_pixels(&appearance, &label, w, h, dpi_scale * raster_scale);
             let image = color_image(w, h, &pixels);
@@ -183,7 +203,7 @@ impl Preview {
             } else {
                 "overlay_preview_switch"
             };
-            let texture = ctx.load_texture(name, image.clone(), egui::TextureOptions::LINEAR);
+            let texture = ctx.load_texture(name, image, egui::TextureOptions::LINEAR);
             let rect_norm = egui::Rect::from_min_max(
                 egui::pos2(
                     ((bounds.left - layout.screen.left) as f64 / width) as f32,
@@ -194,11 +214,7 @@ impl Preview {
                     ((bounds.bottom - layout.screen.top) as f64 / height) as f32,
                 ),
             );
-            layers.push(OverlayLayer {
-                rect_norm,
-                image,
-                texture: Some(texture),
-            });
+            layers.push(OverlayLayer { rect_norm, texture });
         }
         self.overlay_cache = layers;
         self.desktop_cache_dirty = false;
@@ -283,17 +299,18 @@ impl Preview {
     }
     /// Example icons for the arrange demo, styled like the real ones: Previous, number,
     /// initial, Next. They show all four even when some are turned off.
-    pub fn animation_input(&self, settings: &Settings) -> (bool, Vec<egui::ColorImage>) {
-        // Match the Settings window theme: the demo's glyphs follow that theme.
-        let dark = match settings.get("general.theme") {
-            "dark" => true,
-            "light" => false,
-            _ => crate::platform::registry::apps_dark(),
-        };
-        let metrics = tray::Metrics {
-            dark,
-            ..self.metrics
-        };
+    pub fn animation_input(&mut self, settings: &Settings) -> (bool, Vec<egui::ColorImage>) {
+        if let Some(cached) = &self.anim_cache {
+            return cached.clone();
+        }
+        let built = self.build_animation_input(settings);
+        self.anim_cache = Some(built.clone());
+        built
+    }
+    fn build_animation_input(&self, settings: &Settings) -> (bool, Vec<egui::ColorImage>) {
+        // Match the tray taskbar theme so previews on the Tray page agree visually.
+        let metrics = self.metrics;
+        let dark = metrics.dark;
         let (number, initial) = self
             .snapshot
             .as_ref()
@@ -319,7 +336,12 @@ impl Preview {
         (dark, icons)
     }
     pub fn show_desktop_preview(&mut self, ui: &mut egui::Ui, settings: &Settings) {
-        let layout = monitor_layout();
+        let layout = &self.layout;
+        let layout = MonitorLayout {
+            screen: layout.screen,
+            work: layout.work,
+            taskbar: layout.taskbar,
+        };
         self.ensure_icon_textures(ui.ctx());
         self.ensure_overlay_cache(ui.ctx(), settings, &layout);
         let screen_w = (layout.screen.right - layout.screen.left) as f32;
@@ -366,7 +388,16 @@ impl Preview {
                     egui::Color32::from_rgb(25, 25, 25),
                 )
             };
-            painter.rect_filled(tb_rect, egui::CornerRadius::ZERO, bar_bg);
+            painter.rect_filled(
+                tb_rect,
+                egui::CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: 8,
+                    se: 8,
+                },
+                bar_bg,
+            );
             // Simple centered Windows-style 4-pane emblem in the miniature taskbar.
             let win_size = (12.0 * detail_scale * scale).max(4.0);
             let win_center = tb_rect.center();
@@ -409,14 +440,7 @@ impl Preview {
                     egui::Color32::WHITE,
                 );
             }
-            for layer in &mut self.overlay_cache {
-                let texture = layer.texture.get_or_insert_with(|| {
-                    ui.ctx().load_texture(
-                        "overlay_preview_layer",
-                        layer.image.clone(),
-                        egui::TextureOptions::LINEAR,
-                    )
-                });
+            for layer in &self.overlay_cache {
                 let rect = egui::Rect::from_min_max(
                     egui::pos2(
                         canvas.left() + layer.rect_norm.left() * canvas.width(),
@@ -428,7 +452,7 @@ impl Preview {
                     ),
                 );
                 painter.image(
-                    texture.id(),
+                    layer.texture.id(),
                     rect,
                     egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                     egui::Color32::WHITE,

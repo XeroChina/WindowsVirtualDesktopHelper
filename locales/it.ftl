@@ -278,3 +278,15 @@ desktop-accent-color = Barra colore desktop
 show-a-color-bar-for-each-desktop = Mostra una barra colorata sul bordo sinistro per ogni desktop.
 accent-colors = Colori principali
 comma-separated-colors-or-name-color-overrides = Colori separati da virgola o eccezioni come 2=#ff5500, Work=green.
+font = Carattere
+font-style = Stile carattere
+font-style-regular = Normale
+font-style-light = Leggero
+font-style-bold = Grassetto
+font-style-italic = Corsivo
+font-style-bold-italic = Grassetto corsivo
+auto-width = Adatta larghezza al testo
+fit-the-label-width-to-the-desktop-name = Adatta automaticamente la larghezza dell'etichetta al nome del desktop.
+desktop-name-empty = Il nome del desktop non può essere vuoto.
+desktop-name-invalid-chars = Il nome del desktop non può contenere caratteri di controllo.
+desktop-name-too-long = Il nome del desktop è troppo lungo (massimo 128 caratteri).

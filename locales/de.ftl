@@ -278,3 +278,15 @@ desktop-accent-color = Desktop-Akzentbalken
 show-a-color-bar-for-each-desktop = Einen farbigen Balken am linken Rand für jeden Desktop anzeigen.
 accent-colors = Akzentfarben
 comma-separated-colors-or-name-color-overrides = Kommagetrennte Farben oder Überschreibungen wie 2=#ff5500, Work=green.
+font = Schriftart
+font-style = Schriftschnitt
+font-style-regular = Standard
+font-style-light = Fein
+font-style-bold = Fett
+font-style-italic = Kursiv
+font-style-bold-italic = Fett Kursiv
+auto-width = Breite an Text anpassen
+fit-the-label-width-to-the-desktop-name = Die Breite des Labels automatisch an den Desktop-Namen anpassen.
+desktop-name-empty = Der Desktop-Name darf nicht leer sein.
+desktop-name-invalid-chars = Der Desktop-Name darf keine Steuerzeichen enthalten.
+desktop-name-too-long = Der Desktop-Name ist zu lang (maximal 128 Zeichen).

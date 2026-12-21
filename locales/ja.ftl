@@ -278,3 +278,15 @@ desktop-accent-color = デスクトップのアクセントバー
 show-a-color-bar-for-each-desktop = 各デスクトップの左端にカラーバーを表示します。
 accent-colors = アクセントカラー
 comma-separated-colors-or-name-color-overrides = カンマ区切りの色、または 2=#ff5500, Work=green のような上書き指定。
+font = フォント
+font-style = フォントスタイル
+font-style-regular = 標準
+font-style-light = 細字
+font-style-bold = 太字
+font-style-italic = 斜体
+font-style-bold-italic = 太字斜体
+auto-width = テキストに幅を合わせる
+fit-the-label-width-to-the-desktop-name = デスクトップ名に合わせてラベルの幅を自動調整します。
+desktop-name-empty = デスクトップ名は空にできません。
+desktop-name-invalid-chars = デスクトップ名に制御文字を含めることはできません。
+desktop-name-too-long = デスクトップ名が長すぎます（最大 128 文字）。

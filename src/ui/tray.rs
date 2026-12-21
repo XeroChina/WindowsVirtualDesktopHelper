@@ -8,9 +8,26 @@ use windows_sys::Win32::{
 };
 pub const MESSAGE: u32 = 0x8003;
 const TOOLTIP_CAPACITY: usize = 128;
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IconKey {
+    label: String,
+    enabled: bool,
+    symbol: bool,
+    fg: u32,
+    bg: Option<u32>,
+    font: String,
+    size: i32,
+    opacity_bits: u64,
+}
+struct CachedIcon {
+    id: u32,
+    key: IconKey,
+    tip: [u16; TOOLTIP_CAPACITY],
+    icon: HICON,
+}
 pub struct Tray {
     hwnd: HWND,
-    icons: Vec<(u32, HICON)>,
+    icons: Vec<CachedIcon>,
     identity_scope: String,
 }
 impl Tray {
@@ -26,11 +43,11 @@ impl Tray {
         }
     }
     pub fn clear(&mut self) {
-        for (id, icon) in self.icons.drain(..) {
+        for entry in self.icons.drain(..) {
             unsafe {
-                let data = identity(self.hwnd, &self.identity_scope, id);
+                let data = identity(self.hwnd, &self.identity_scope, entry.id);
                 Shell_NotifyIconW(NIM_DELETE, &data);
-                DestroyIcon(icon);
+                DestroyIcon(entry.icon);
             }
         }
     }
@@ -58,58 +75,77 @@ impl Tray {
         let metrics = metrics();
         let mut complete = true;
         for (id, label, enabled) in icons {
+            let symbol = id >= 3;
+            let key = icon_key(&label, s, enabled, symbol, metrics);
+            let tip = if connected {
+                tooltip(id, snap)
+            } else {
+                shell_text(&crate::i18n::format(
+                    "tray-reconnecting",
+                    &[("role", (icon_name(id)).to_string().into())],
+                ))
+            };
+            let old = previous
+                .iter()
+                .position(|entry| entry.id == id)
+                .map(|i| previous.remove(i));
+            if let Some(cached) = old.as_ref() {
+                if cached.key == key && cached.tip == tip {
+                    self.icons.push(old.unwrap());
+                    continue;
+                }
+            }
             unsafe {
-                let icon = icon(&label, s, enabled, id >= 3, metrics);
-                let mut data = identity(self.hwnd, &self.identity_scope, id);
-                data.uFlags |= NIF_ICON | NIF_MESSAGE | NIF_TIP;
-                data.uCallbackMessage = MESSAGE;
-                data.hIcon = icon;
-                data.szTip = if connected {
-                    tooltip(id, snap)
-                } else {
-                    shell_text(&crate::i18n::format(
-                        "tray-reconnecting",
-                        &[("role", (icon_name(id)).to_string().into())],
-                    ))
+                let (icon_handle, reused) = match old.as_ref() {
+                    Some(cached) if cached.key == key => (cached.icon, true),
+                    _ => (icon(&label, s, enabled, symbol, metrics), false),
                 };
-                let old = previous
-                    .iter()
-                    .position(|(old_id, _)| *old_id == id)
-                    .map(|i| previous.remove(i).1);
-                // Also replace an orphaned icon after an unclean shutdown.
-                if icon.is_null() {
+                if icon_handle.is_null() {
                     complete = false;
-                    if let Some(old) = old {
-                        self.icons.push((id, old));
+                    if let Some(cached) = old {
+                        self.icons.push(cached);
                     }
                     continue;
                 }
+                let mut data = identity(self.hwnd, &self.identity_scope, id);
+                data.uFlags |= NIF_ICON | NIF_MESSAGE | NIF_TIP;
+                data.uCallbackMessage = MESSAGE;
+                data.hIcon = icon_handle;
+                data.szTip = tip;
+                // Also replace an orphaned icon after an unclean shutdown.
                 let updated = notify(NIM_MODIFY, &data) || notify(NIM_ADD, &data);
-                if let Some(old) = old {
-                    DestroyIcon(old);
+                if let Some(cached) = old {
+                    if !reused {
+                        DestroyIcon(cached.icon);
+                    }
                 }
                 if updated {
-                    self.icons.push((id, icon));
+                    self.icons.push(CachedIcon {
+                        id,
+                        key,
+                        tip,
+                        icon: icon_handle,
+                    });
                 } else {
                     complete = false;
-                    DestroyIcon(icon);
+                    DestroyIcon(icon_handle);
                 }
             }
         }
-        for (id, icon) in previous {
+        for entry in previous {
             unsafe {
-                let data = identity(self.hwnd, &self.identity_scope, id);
+                let data = identity(self.hwnd, &self.identity_scope, entry.id);
                 notify(NIM_DELETE, &data);
-                DestroyIcon(icon);
+                DestroyIcon(entry.icon);
             }
         }
         complete
     }
     pub fn notify(&self, title: &str, message: &str) -> bool {
-        let Some((id, _)) = self.icons.first() else {
+        let Some(entry) = self.icons.first() else {
             return false;
         };
-        let mut data = identity(self.hwnd, &self.identity_scope, *id);
+        let mut data = identity(self.hwnd, &self.identity_scope, entry.id);
         data.uFlags |= NIF_INFO;
         data.szInfoTitle = shell_text(title);
         data.szInfo = shell_text(message);
@@ -275,15 +311,7 @@ pub fn metrics() -> Metrics {
         }
     }
 }
-/// Shared premultiplied BGRA artwork. Settings displays these exact icon pixels.
-pub fn pixels(
-    label: &str,
-    s: &Settings,
-    enabled: bool,
-    symbol: bool,
-    metrics: Metrics,
-) -> Vec<u32> {
-    let size = metrics.size;
+fn icon_key(label: &str, s: &Settings, enabled: bool, symbol: bool, metrics: Metrics) -> IconKey {
     let theme = if metrics.dark { "dark" } else { "light" };
     let fg = super::color(s.get(&format!("theme.icons.iconFG.{theme}")), 0xffffff);
     let bg = if s.bool("theme.icons.transparentBackground") {
@@ -308,7 +336,34 @@ pub fn pixels(
     } else {
         s.number("theme.icons.disabledOpacity").clamp(0., 1.)
     };
-    rasterize(label, size, font, fg, bg, opacity)
+    IconKey {
+        label: label.to_owned(),
+        enabled,
+        symbol,
+        fg,
+        bg,
+        font: font.to_owned(),
+        size: metrics.size,
+        opacity_bits: opacity.to_bits(),
+    }
+}
+/// Shared premultiplied BGRA artwork. Settings displays these exact icon pixels.
+pub fn pixels(
+    label: &str,
+    s: &Settings,
+    enabled: bool,
+    symbol: bool,
+    metrics: Metrics,
+) -> Vec<u32> {
+    let key = icon_key(label, s, enabled, symbol, metrics);
+    rasterize(
+        &key.label,
+        key.size,
+        &key.font,
+        key.fg,
+        key.bg,
+        f64::from_bits(key.opacity_bits),
+    )
 }
 /// HICON and the preview share selection, DPI, colors, opacity and glyph layout.
 unsafe fn icon(label: &str, s: &Settings, enabled: bool, symbol: bool, metrics: Metrics) -> HICON {
@@ -398,12 +453,11 @@ fn rasterize(
         let old = SelectObject(dc, bitmap);
         std::ptr::write_bytes(bits, 0, (high * high * 4) as usize);
         let text = label;
-        let mut height = (high as f64 * 0.94) as i32;
+        let max_height = (high as f64 * 0.94) as i32;
         let label = wide(label);
-        let mut font;
-        loop {
-            font = super::font(font_name, height, text, ANTIALIASED_QUALITY);
-            let previous = SelectObject(dc, font);
+        let fits = |h: i32| -> (HFONT, bool) {
+            let candidate = super::font(font_name, h, text, ANTIALIASED_QUALITY);
+            let previous = SelectObject(dc, candidate);
             let mut extent = RECT {
                 left: 0,
                 top: 0,
@@ -418,11 +472,31 @@ fn rasterize(
                 DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
             );
             SelectObject(dc, previous);
-            if extent.right <= high - 8 || height <= 8 {
-                break;
+            (candidate, extent.right <= high - 8)
+        };
+        let (mut font, ok) = fits(max_height);
+        if !ok && max_height > 8 {
+            let mut lo = 8;
+            let mut hi = max_height - 1;
+            let mut best = 8;
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                let (candidate, mid_ok) = fits(mid);
+                if mid_ok {
+                    DeleteObject(font);
+                    font = candidate;
+                    best = mid;
+                    lo = mid + 1;
+                } else {
+                    DeleteObject(candidate);
+                    hi = mid - 1;
+                }
             }
-            DeleteObject(font);
-            height -= 2;
+            if best == 8 && lo == 8 {
+                let (candidate, _) = fits(8);
+                DeleteObject(font);
+                font = candidate;
+            }
         }
         let previous_font = SelectObject(dc, font);
         SetBkMode(dc, TRANSPARENT as i32);
@@ -651,7 +725,7 @@ mod tests {
         assert_eq!(offline[0], (1, "?".into(), false));
         assert_eq!(offline[1], (2, "?".into(), false));
         assert!(offline.iter().all(|(_, _, enabled)| !enabled));
-        let ids = tray.icons.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        let ids = tray.icons.iter().map(|entry| entry.id).collect::<Vec<_>>();
         assert!(tray.update_with(&settings, &snap, true, |operation, data| {
             assert_eq!(operation, NIM_MODIFY);
             let id = data.uID;
@@ -663,13 +737,20 @@ mod tests {
             registered.contains(&id)
         }));
         assert_eq!(
-            tray.icons.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            tray.icons.iter().map(|entry| entry.id).collect::<Vec<_>>(),
             ids
         );
+        // Unchanged icons and tooltips skip NIM_MODIFY completely.
+        let mut redundant_calls = 0;
+        assert!(tray.update_with(&settings, &snap, true, |_, _| {
+            redundant_calls += 1;
+            true
+        }));
+        assert_eq!(redundant_calls, 0);
         // These HICONs were never sent to the shell; release them locally.
-        for (_, icon) in tray.icons.drain(..) {
+        for entry in tray.icons.drain(..) {
             unsafe {
-                DestroyIcon(icon);
+                DestroyIcon(entry.icon);
             }
         }
     }

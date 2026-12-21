@@ -278,3 +278,15 @@ desktop-accent-color = Barre d'accentuation par bureau
 show-a-color-bar-for-each-desktop = Afficher une barre colorée à gauche pour chaque bureau.
 accent-colors = Couleurs d'accentuation
 comma-separated-colors-or-name-color-overrides = Couleurs séparées par des virgules ou règles comme 2=#ff5500, Work=green.
+font = Police
+font-style = Style de police
+font-style-regular = Normal
+font-style-light = Fin
+font-style-bold = Gras
+font-style-italic = Italique
+font-style-bold-italic = Gras italique
+auto-width = Adapter la largeur au texte
+fit-the-label-width-to-the-desktop-name = Ajuste automatiquement la largeur de l'étiquette au nom du bureau.
+desktop-name-empty = Le nom du bureau ne peut pas être vide.
+desktop-name-invalid-chars = Le nom du bureau ne peut pas contenir de caractères de contrôle.
+desktop-name-too-long = Le nom du bureau est trop long (128 caractères maximum).

@@ -1,10 +1,34 @@
 //! Startup discovery shared by the tray and Settings processes.
-use super::{Catalog, CHOICES, MESSAGE_IDS, SOURCES};
+use super::{Catalog, LoadedCatalog, CHOICES, MESSAGE_IDS, SOURCES};
 use fluent_bundle::{concurrent::FluentBundle, FluentResource};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
+
+fn build_plain(bundle: &FluentBundle<FluentResource>) -> HashMap<String, String> {
+    let mut plain = HashMap::new();
+    for key in MESSAGE_IDS {
+        if let Some(pattern) = bundle.get_message(key).and_then(|m| m.value()) {
+            let mut errors = Vec::new();
+            let value = bundle.format_pattern(pattern, None, &mut errors);
+            if errors.is_empty() {
+                plain.insert((*key).into(), value.into_owned());
+            }
+        }
+    }
+    plain
+}
+
+pub(super) fn parse_loaded(locale: &str, source: &str) -> Result<LoadedCatalog, String> {
+    let translated = bundle(locale, source)?;
+    let plain = build_plain(&translated);
+    Ok(LoadedCatalog {
+        bundle: translated,
+        plain,
+    })
+}
 
 fn bundle(locale: &str, source: &str) -> Result<FluentBundle<FluentResource>, String> {
     let locale = locale.parse().map_err(|e| format!("Invalid locale: {e}"))?;
@@ -43,22 +67,16 @@ fn catalog(locale: &str, name: &str, source: &str, external: bool) -> Result<Cat
             );
         }
     }
-    let mut plain = HashMap::new();
-    for key in MESSAGE_IDS {
-        if let Some(pattern) = translated.get_message(key).and_then(|m| m.value()) {
-            let mut errors = Vec::new();
-            let value = translated.format_pattern(pattern, None, &mut errors);
-            if errors.is_empty() {
-                plain.insert((*key).into(), value.into_owned());
-            }
-        }
-    }
+    let plain = build_plain(&translated);
     Ok(Catalog {
         locale: locale.into(),
         name,
         external,
-        bundle: translated,
-        plain,
+        embedded_source: None,
+        loaded: OnceLock::from(LoadedCatalog {
+            bundle: translated,
+            plain,
+        }),
     })
 }
 
@@ -70,7 +88,13 @@ pub(super) fn embedded() -> Vec<Catalog> {
                 .iter()
                 .find(|(id, _)| id == locale)
                 .map_or(*locale, |(_, name)| *name);
-            catalog(locale, name, source, false).expect("validated embedded catalog")
+            Catalog {
+                locale: (*locale).into(),
+                name: name.into(),
+                external: false,
+                embedded_source: Some(*source),
+                loaded: OnceLock::new(),
+            }
         })
         .collect()
 }
@@ -205,21 +229,25 @@ mod tests {
             Some("eo")
         );
         let eo = catalogs.iter().find(|c| c.locale == "eo").unwrap();
-        assert_eq!(eo.plain["general"], "Ĝenerala");
+        assert_eq!(eo.loaded().plain["general"], "Ĝenerala");
         assert!(super::super::choices_from(&catalogs, "Auto")
             .contains(&("eo".into(), "Esperanto · eo.ftl".into())));
         let mut args = fluent_bundle::FluentArgs::new();
         args.set("number", 3);
         assert_eq!(
             super::super::format_bundles(
-                [&eo.bundle, &catalogs[0].bundle],
+                [&eo.loaded().bundle, &catalogs[0].loaded().bundle],
                 "desktop-number-label",
                 &args
             ),
             "Labortablo 3"
         );
         assert_eq!(
-            super::super::format_bundles([&eo.bundle, &catalogs[0].bundle], "width", &args),
+            super::super::format_bundles(
+                [&eo.loaded().bundle, &catalogs[0].loaded().bundle],
+                "width",
+                &args
+            ),
             "Width"
         );
         std::fs::remove_file(fixture.0.join("config/eo.ftl")).unwrap();
@@ -260,16 +288,24 @@ mod tests {
         );
         assert_eq!(catalogs.iter().filter(|c| c.locale == "de").count(), 1);
         let de = catalogs.iter().find(|c| c.locale == "de").unwrap();
-        assert_eq!(de.plain["general"], "Config German");
-        assert_eq!(de.plain["width"], "Breite");
+        assert_eq!(de.loaded().plain["general"], "Config German");
+        assert_eq!(de.loaded().plain["width"], "Breite");
         assert_eq!(
-            catalogs.iter().find(|c| c.locale == "eo").unwrap().plain["general"],
+            catalogs.iter().find(|c| c.locale == "eo").unwrap().loaded().plain["general"],
             "Ĝenerala"
         );
         assert_eq!(
-            catalogs.iter().find(|c| c.locale == "fr").unwrap().plain["general"],
+            catalogs.iter().find(|c| c.locale == "fr").unwrap().loaded().plain["general"],
             "Général"
         );
+    }
+    #[test]
+    fn embedded_catalogs_stay_unloaded_until_accessed() {
+        let catalogs = embedded();
+        assert!(catalogs.iter().all(|c| !c.is_loaded()));
+        assert_eq!(catalogs[0].loaded().plain["general"], "General");
+        assert!(catalogs[0].is_loaded());
+        assert!(catalogs[1..].iter().all(|c| !c.is_loaded()));
     }
     #[test]
     fn installed_directories_do_not_require_i18n_initialization() {

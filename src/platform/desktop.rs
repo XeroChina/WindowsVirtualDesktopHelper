@@ -8,7 +8,7 @@ use windows_sys::{
         Foundation::{FreeLibrary, HMODULE, HWND},
         System::{
             Com::*,
-            LibraryLoader::{GetProcAddress, LoadLibraryW},
+            LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
             Registry::HKEY_CURRENT_USER,
         },
         UI::WindowsAndMessaging::{GetAncestor, GA_ROOTOWNER},
@@ -57,20 +57,29 @@ impl Drop for Com {
 }
 struct HString {
     module: HMODULE,
+    owned_module: bool,
     raw: Ptr,
     delete: unsafe extern "system" fn(Ptr) -> i32,
 }
 impl HString {
     fn new(text: &str) -> Result<Self, String> {
         unsafe {
-            let module = LoadLibraryW(super::wide("combase.dll").as_ptr());
+            let name = super::wide("combase.dll");
+            let mut module = GetModuleHandleW(name.as_ptr());
+            let mut owned_module = false;
+            if module.is_null() {
+                module = LoadLibraryW(name.as_ptr());
+                owned_module = !module.is_null();
+            }
             if module.is_null() {
                 return Err(std::io::Error::last_os_error().to_string());
             }
             let create_proc = GetProcAddress(module, c"WindowsCreateString".as_ptr().cast());
             let delete_proc = GetProcAddress(module, c"WindowsDeleteString".as_ptr().cast());
             let (Some(create_proc), Some(delete_proc)) = (create_proc, delete_proc) else {
-                FreeLibrary(module);
+                if owned_module {
+                    FreeLibrary(module);
+                }
                 return Err(crate::i18n::text("desktop-operation-unsupported").into());
             };
             let create: unsafe extern "system" fn(*const u16, u32, *mut Ptr) -> i32 =
@@ -80,11 +89,14 @@ impl HString {
             let mut raw = std::ptr::null_mut();
             let hr = create(utf16.as_ptr(), utf16.len() as u32, &mut raw);
             if hr < 0 {
-                FreeLibrary(module);
+                if owned_module {
+                    FreeLibrary(module);
+                }
                 return Err(format!("WindowsCreateString HRESULT 0x{:08X}", hr as u32));
             }
             Ok(Self {
                 module,
+                owned_module,
                 raw,
                 delete,
             })
@@ -97,7 +109,7 @@ impl Drop for HString {
             if !self.raw.is_null() {
                 (self.delete)(self.raw);
             }
-            if !self.module.is_null() {
+            if self.owned_module && !self.module.is_null() {
                 FreeLibrary(self.module);
             }
         }
@@ -112,13 +124,13 @@ fn guid_to_u128(id: GUID) -> u128 {
 pub fn normalize_desktop_name(name: &str) -> Result<String, String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
-        return Err("Desktop name cannot be empty".into());
+        return Err(crate::i18n::text("desktop-name-empty").into());
     }
     if trimmed.chars().any(char::is_control) {
-        return Err("Desktop name cannot contain control characters".into());
+        return Err(crate::i18n::text("desktop-name-invalid-chars").into());
     }
     if trimmed.chars().count() > 128 {
-        return Err("Desktop name is too long (maximum 128 characters)".into());
+        return Err(crate::i18n::text("desktop-name-too-long").into());
     }
     Ok(trimmed.to_string())
 }

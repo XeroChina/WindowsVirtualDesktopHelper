@@ -278,3 +278,15 @@ desktop-accent-color = 桌面强调色条
 show-a-color-bar-for-each-desktop = 在标签左侧为不同桌面显示彩色竖条。
 accent-colors = 强调色列表
 comma-separated-colors-or-name-color-overrides = 用逗号分隔颜色，或指定覆盖如 2=#ff5500, 工作=green。
+font = 字体
+font-style = 字体样式
+font-style-regular = 常规
+font-style-light = 细体
+font-style-bold = 粗体
+font-style-italic = 斜体
+font-style-bold-italic = 粗斜体
+auto-width = 自适应文字宽度
+fit-the-label-width-to-the-desktop-name = 根据桌面名称长度自动调整标签宽度。
+desktop-name-empty = 桌面名称不能为空。
+desktop-name-invalid-chars = 桌面名称不能包含控制字符。
+desktop-name-too-long = 桌面名称过长（最多 128 个字符）。

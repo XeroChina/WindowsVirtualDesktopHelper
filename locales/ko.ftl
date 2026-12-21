@@ -278,3 +278,15 @@ desktop-accent-color = 데스크톱 강조 막대
 show-a-color-bar-for-each-desktop = 각 데스크톱의 왼쪽 가장자리에 색상 막대를 표시합니다.
 accent-colors = 강조 색상
 comma-separated-colors-or-name-color-overrides = 쉼표로 구분된 색상 또는 2=#ff5500, Work=green 같은 지정 값.
+font = 글꼴
+font-style = 글꼴 스타일
+font-style-regular = 보통
+font-style-light = 가늘게
+font-style-bold = 굵게
+font-style-italic = 기울임꼴
+font-style-bold-italic = 굵은 기울임꼴
+auto-width = 텍스트에 맞춰 너비 조정
+fit-the-label-width-to-the-desktop-name = 데스크톱 이름에 맞게 레이블 너비를 자동으로 조정합니다.
+desktop-name-empty = 데스크톱 이름은 비워 둘 수 없습니다.
+desktop-name-invalid-chars = 데스크톱 이름에 제어 문자를 포함할 수 없습니다.
+desktop-name-too-long = 데스크톱 이름이 너무 깁니다(최대 128자).

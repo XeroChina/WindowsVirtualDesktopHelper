@@ -398,7 +398,7 @@ mod tests {
         assert_eq!(s.get("general.theme"), "dark");
         assert!(s.bool("feature.showDesktopNumberInIconTray"));
         assert!(s.validate().is_ok());
-        assert_eq!(DEFAULTS.len(), 91);
+        assert_eq!(DEFAULTS.len(), 92);
         for mode in ["stop", "wrap", "create"] {
             s.set("feature.desktopSwitchBoundary", mode);
             assert!(s.validate().is_ok(), "{mode}");

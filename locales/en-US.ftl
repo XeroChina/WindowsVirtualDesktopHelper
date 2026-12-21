@@ -277,3 +277,15 @@ desktop-accent-color = Desktop accent bar
 show-a-color-bar-for-each-desktop = Show a colored bar along the left edge for each desktop.
 accent-colors = Accent colors
 comma-separated-colors-or-name-color-overrides = Comma-separated colors, or overrides like 2=#ff5500, Work=green.
+font = Font
+font-style = Font style
+font-style-regular = Regular
+font-style-light = Light
+font-style-bold = Bold
+font-style-italic = Italic
+font-style-bold-italic = Bold Italic
+auto-width = Fit width to text
+fit-the-label-width-to-the-desktop-name = Automatically size the label width to fit the desktop name.
+desktop-name-empty = Desktop name cannot be empty.
+desktop-name-invalid-chars = Desktop name cannot contain control characters.
+desktop-name-too-long = Desktop name is too long (maximum 128 characters).

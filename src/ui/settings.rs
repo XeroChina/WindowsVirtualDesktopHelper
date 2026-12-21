@@ -43,6 +43,13 @@ const THEME: [(&str, &str); 3] = [
     ("light", "light"),
     ("dark", "dark"),
 ];
+const FONT_STYLES: [(&str, &str); 5] = [
+    ("", "font-style-regular"),
+    ("light", "font-style-light"),
+    ("bold", "font-style-bold"),
+    ("italic", "font-style-italic"),
+    ("bold-italic", "font-style-bold-italic"),
+];
 const BOUNDARY: [(&str, &str); 3] = [
     ("stop", "boundary-stop"),
     ("wrap", "boundary-wrap"),
@@ -103,6 +110,7 @@ struct OverlaySpec<'a> {
     corners: &'static str,
     dimensions: &'static [&'static str],
     custom_key: &'static str,
+    font_key: &'static str,
     text_size: &'static [&'static str],
     offset: &'static str,
 }
@@ -113,17 +121,28 @@ struct SystemFonts {
 }
 
 impl SystemFonts {
-    fn load() -> Self {
+    fn load(locale: &str) -> Self {
         let root = std::env::var_os("WINDIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
             .join("Fonts");
-        let candidates: [(&str, &[&str]); 7] = [
+        let normalized = locale.replace('_', "-");
+        let primary_cjk: (&str, &[&str]) = if normalized.starts_with("ja") {
+            ("yugothic", &["YuGothM.ttc", "YuGothR.ttc", "meiryo.ttc"])
+        } else if normalized.starts_with("ko") {
+            ("malgun", &["malgun.ttf"])
+        } else if normalized.starts_with("zh-Hant")
+            || normalized.starts_with("zh-TW")
+            || normalized.starts_with("zh-HK")
+            || normalized.starts_with("zh-MO")
+        {
+            ("msjh", &["msjh.ttc", "msjh.ttf"])
+        } else {
+            ("msyh", &["msyh.ttc", "msyh.ttf"])
+        };
+        let candidates: [(&str, &[&str]); 4] = [
             ("segoeui", &["segoeui.ttf"]),
-            ("msyh", &["msyh.ttc", "msyh.ttf"]),
-            ("msjh", &["msjh.ttc", "msjh.ttf"]),
-            ("yugothic", &["YuGothM.ttc", "YuGothR.ttc", "meiryo.ttc"]),
-            ("malgun", &["malgun.ttf"]),
+            primary_cjk,
             ("seguisym", &["seguisym.ttf"]),
             ("consola", &["consola.ttf"]),
         ];
@@ -149,27 +168,14 @@ impl SystemFonts {
         if self.locale == locale {
             return;
         }
+        let reloaded = Self::load(locale);
+        self.loaded = reloaded.loaded;
         let mut fonts = egui::FontDefinitions::default();
         let has = |name: &str| self.loaded.iter().any(|(n, _)| n == name);
+        let cjk_names = ["yugothic", "malgun", "msjh", "msyh"];
         for (name, data) in &self.loaded {
             fonts.font_data.insert(name.clone(), data.clone());
         }
-        let cjk = {
-            let normalized = locale.replace('_', "-");
-            if normalized.starts_with("ja") {
-                ["yugothic", "msyh", "msjh", "malgun"]
-            } else if normalized.starts_with("ko") {
-                ["malgun", "msyh", "msjh", "yugothic"]
-            } else if normalized.starts_with("zh-Hant")
-                || normalized.starts_with("zh-TW")
-                || normalized.starts_with("zh-HK")
-                || normalized.starts_with("zh-MO")
-            {
-                ["msjh", "msyh", "yugothic", "malgun"]
-            } else {
-                ["msyh", "msjh", "yugothic", "malgun"]
-            }
-        };
         let proportional = fonts
             .families
             .entry(egui::FontFamily::Proportional)
@@ -178,7 +184,7 @@ impl SystemFonts {
         if has("segoeui") {
             front.push("segoeui".to_string());
         }
-        for name in cjk {
+        for name in cjk_names {
             if has(name) {
                 front.push(name.to_string());
             }
@@ -197,7 +203,7 @@ impl SystemFonts {
         if has("consola") {
             mono_front.push("consola".to_string());
         }
-        for name in cjk {
+        for name in cjk_names {
             if has(name) {
                 mono_front.push(name.to_string());
             }
@@ -227,6 +233,10 @@ struct SettingsApp {
     events_tx: mpsc::Sender<UiEvent>,
     events_rx: mpsc::Receiver<UiEvent>,
     fonts: SystemFonts,
+    installed_fonts: Vec<String>,
+    cached_dark: bool,
+    applied_dark: Option<bool>,
+    cached_os_dark: bool,
     caption_theme: String,
     caption_locale: String,
     caption_os_dark: bool,
@@ -245,9 +255,12 @@ impl SettingsApp {
             });
             obs_ctx.request_repaint();
         });
-        let mut fonts = SystemFonts::load();
+        let mut fonts = SystemFonts::load(crate::i18n::locale());
         fonts.apply_if_needed(&cc.egui_ctx);
-        apply_theme(&cc.egui_ctx, effective_dark(&settings));
+        let cached_os_dark = registry::apps_dark();
+        let cached_dark = effective_dark(&settings);
+        apply_theme(&cc.egui_ctx, cached_dark);
+        let installed_fonts = super::installed_font_families();
         let page = PAGES
             .iter()
             .find(|p| p.0 == settings.get("ui-page"))
@@ -271,6 +284,10 @@ impl SettingsApp {
             events_tx,
             events_rx,
             fonts,
+            installed_fonts,
+            cached_dark,
+            applied_dark: Some(cached_dark),
+            cached_os_dark,
             caption_theme: String::new(),
             caption_locale: String::new(),
             caption_os_dark: false,
@@ -281,6 +298,8 @@ impl SettingsApp {
         while let Ok(event) = self.events_rx.try_recv() {
             match event {
                 UiEvent::RefreshTray(refresh) => {
+                    self.cached_os_dark = registry::apps_dark();
+                    self.cached_dark = effective_dark(&self.settings);
                     self.tray_preview.refresh(&self.settings, refresh);
                     self.tray_animation.invalidate();
                 }
@@ -355,6 +374,8 @@ impl SettingsApp {
         }
         crate::i18n::configure(candidate.get("general.language"));
         self.settings = candidate;
+        self.cached_os_dark = registry::apps_dark();
+        self.cached_dark = effective_dark(&self.settings);
         self.tray_preview
             .refresh(&self.settings, super::tray_preview::Refresh::Change);
         self.tray_animation.invalidate();
@@ -541,7 +562,7 @@ impl SettingsApp {
         parent.is_none_or(|key| self.settings.bool(key))
     }
     fn dark(&self) -> bool {
-        effective_dark(&self.settings)
+        self.cached_dark
     }
     fn managed(
         &mut self,
@@ -625,7 +646,7 @@ impl SettingsApp {
         meta: &RowMeta<'_>,
         add_control: impl FnOnce(&mut Self, &mut egui::Ui),
     ) {
-        let muted = meta.style == Child && !meta.enabled;
+        let muted = !meta.enabled;
         let text_color = if muted {
             ui.visuals().weak_text_color()
         } else {
@@ -687,7 +708,7 @@ impl SettingsApp {
                 enabled,
             },
             |app, ui| {
-                if toggle_switch(ui, value, enabled).clicked() && enabled {
+                if toggle_switch(ui, value, enabled) && enabled {
                     app.pending_actions
                         .push(Action::Set(key, (!value).to_string()));
                 }
@@ -716,7 +737,7 @@ impl SettingsApp {
                     enabled,
                 };
                 app.row_content(ui, &meta, |app, ui| {
-                    if toggle_switch(ui, value, enabled).clicked() && enabled {
+                    if toggle_switch(ui, value, enabled) && enabled {
                         app.pending_actions
                             .push(Action::Set(key, (!value).to_string()));
                     }
@@ -857,40 +878,121 @@ impl SettingsApp {
             self.flush();
         }
     }
-    fn presets(&mut self, ui: &mut egui::Ui, keys: &'static [&'static str], title: &str) {
-        let selected = crate::settings::preset_index(&self.settings, keys);
-        let enabled = selected.is_some() && keys.iter().all(|key| self.enabled(key));
+    fn font_picker(&mut self, ui: &mut egui::Ui, key: &'static str) {
+        let enabled = self.enabled(key);
+        let current = self.settings.get(key).to_string();
+        let (family, style) = super::parse_font_spec(&current);
+        let family = family.to_string();
+        let style = style.to_string();
+        self.row(
+            ui,
+            RowMeta {
+                style: Child,
+                title: crate::i18n::text("font"),
+                description: "",
+                key,
+                enabled,
+            },
+            |app, ui| {
+                ui.add_enabled_ui(enabled, |ui| {
+                    egui::ComboBox::from_id_salt(format!("{key}_family"))
+                        .width(200.0)
+                        .selected_text(&family)
+                        .show_ui(ui, |ui| {
+                            for name in &app.installed_fonts {
+                                if ui.selectable_label(*name == family, name).clicked() {
+                                    let spec = super::format_font_spec(name, &style);
+                                    app.pending_actions.push(Action::Set(key, spec));
+                                }
+                            }
+                        });
+                });
+            },
+        );
+        let style_label = FONT_STYLES
+            .iter()
+            .find(|(id, _)| *id == style)
+            .map(|(_, label)| crate::i18n::text(label))
+            .unwrap_or_else(|| crate::i18n::text("font-style-regular"));
+        self.setting_row(
+            ui,
+            RowMeta {
+                style: Child,
+                title: crate::i18n::text("font-style"),
+                description: "",
+                key: "",
+                enabled,
+            },
+            |app, ui| {
+                ui.add_enabled_ui(enabled, |ui| {
+                    egui::ComboBox::from_id_salt(format!("{key}_style"))
+                        .width(200.0)
+                        .selected_text(style_label)
+                        .show_ui(ui, |ui| {
+                            for (id, label_key) in FONT_STYLES {
+                                let label = crate::i18n::text(label_key);
+                                if ui.selectable_label(style == id, label).clicked() {
+                                    let spec = super::format_font_spec(&family, id);
+                                    app.pending_actions.push(Action::Set(key, spec));
+                                }
+                            }
+                        });
+                });
+            },
+        );
+    }
+    fn font_size_picker(&mut self, ui: &mut egui::Ui, key: &'static str) {
+        let enabled = self.enabled(key);
+        let preset = crate::settings::preset_index(&self.settings, &[key]);
+        let mut value = self
+            .edits
+            .get(key)
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or_else(|| self.settings.number(key));
         let labels = [
             crate::i18n::text("small"),
             crate::i18n::text("medium"),
             crate::i18n::text("large"),
+            crate::i18n::text("custom"),
         ];
-        let selected_label = selected
-            .map(|i| labels[i])
-            .unwrap_or_else(|| crate::i18n::text("custom"));
-        self.managed(ui, keys, selected.is_some(), |app, ui| {
+        let selected = preset.unwrap_or(3);
+        self.managed(ui, &[key], true, |app, ui| {
             let meta = RowMeta {
                 style: Child,
-                title,
+                title: crate::i18n::text("text-size"),
                 description: "",
                 key: "",
                 enabled,
             };
             app.setting_row(ui, meta, |app, ui| {
                 ui.add_enabled_ui(enabled, |ui| {
-                    egui::ComboBox::from_id_salt(keys[0])
-                        .width(200.0)
-                        .selected_text(selected_label)
-                        .show_ui(ui, |ui| {
-                            for (i, label) in labels.iter().enumerate() {
-                                if ui.selectable_label(selected == Some(i), *label).clicked() {
-                                    let val = crate::settings::SIZES[i];
-                                    let many =
-                                        keys.iter().map(|key| (*key, val.to_string())).collect();
-                                    app.pending_actions.push(Action::SetMany(many));
+                    ui.horizontal(|ui| {
+                        let range = 6.0..=72.0_f64.max(value);
+                        let drag = egui::DragValue::new(&mut value)
+                            .range(range)
+                            .speed(0.5)
+                            .suffix(" pt");
+                        let drag_resp = ui.add(drag);
+                        if drag_resp.changed() {
+                            app.edits.insert(key.into(), format!("{value:.1}"));
+                            app.flush_at = Some(Instant::now() + Duration::from_millis(250));
+                        }
+                        if drag_resp.drag_stopped() || drag_resp.lost_focus() {
+                            app.flush();
+                        }
+                        egui::ComboBox::from_id_salt(key)
+                            .width(120.0)
+                            .selected_text(labels[selected])
+                            .show_ui(ui, |ui| {
+                                for (i, label) in labels.iter().enumerate().take(3) {
+                                    if ui.selectable_label(selected == i, *label).clicked() {
+                                        let val = crate::settings::SIZES[i];
+                                        app.edits.remove(key);
+                                        app.pending_actions.push(Action::Set(key, val.into()));
+                                    }
                                 }
-                            }
-                        });
+                            });
+                    });
                 });
             });
         });
@@ -960,11 +1062,15 @@ impl SettingsApp {
             });
         });
         if selected == 3 {
-            for (key, title, maximum) in [
-                (dimensions[0], crate::i18n::text("width"), 1920.0_f64),
-                (dimensions[1], crate::i18n::text("height"), 1080.0_f64),
+            for (key, title, minimum, maximum) in [
+                (dimensions[0], crate::i18n::text("width"), 40.0_f64, 1920.0_f64),
+                (dimensions[1], crate::i18n::text("height"), 18.0_f64, 1080.0_f64),
             ] {
-                let mut value = self.settings.number(key);
+                let mut value = self
+                    .edits
+                    .get(key)
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or_else(|| self.settings.number(key));
                 let row_enabled = self.enabled(key) && self.enabled(custom_key);
                 self.row(
                     ui,
@@ -977,21 +1083,28 @@ impl SettingsApp {
                     },
                     |app, ui| {
                         ui.add_enabled_ui(row_enabled, |ui| {
-                            ui.vertical(|ui| {
-                                let text = crate::i18n::format(
-                                    "pixels",
-                                    &[("value", format!("{value:.0}").into())],
-                                );
-                                ui.label(egui::RichText::new(text).size(12.0).weak());
-                                let range = 1.0..=maximum.max(value);
+                            ui.horizontal(|ui| {
+                                let range = minimum.min(value)..=maximum.max(value);
+                                let drag = egui::DragValue::new(&mut value)
+                                    .range(range.clone())
+                                    .speed(2.0)
+                                    .suffix(" px");
+                                let drag_resp = ui.add(drag);
                                 let slider = egui::Slider::new(&mut value, range)
                                     .step_by(1.0)
                                     .show_value(false);
-                                if ui.add_sized([200.0, 18.0], slider).changed() {
-                                    app.pending_actions.push(Action::SetMany(vec![
-                                        (key, format!("{value:.0}")),
-                                        (custom_key, "true".into()),
-                                    ]));
+                                let slider_resp = ui.add_sized([130.0, 18.0], slider);
+                                if drag_resp.changed() || slider_resp.changed() {
+                                    app.edits.insert(key.into(), format!("{value:.0}"));
+                                    app.edits.insert(custom_key.into(), "true".into());
+                                    app.flush_at =
+                                        Some(Instant::now() + Duration::from_millis(250));
+                                }
+                                if drag_resp.drag_stopped()
+                                    || slider_resp.drag_stopped()
+                                    || drag_resp.lost_focus()
+                                {
+                                    app.flush();
                                 }
                             });
                         });
@@ -1001,7 +1114,11 @@ impl SettingsApp {
         }
     }
     fn distance(&mut self, ui: &mut egui::Ui, key: &'static str, position: &str) {
-        let mut value = self.settings.number(key);
+        let mut value = self
+            .edits
+            .get(key)
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or_else(|| self.settings.number(key));
         let supported = (0. ..=200.).contains(&value);
         let relevant = self.settings.get(position) != "middlecenter";
         let enabled = self.enabled(key) && supported && relevant;
@@ -1020,20 +1137,27 @@ impl SettingsApp {
             };
             app.setting_row(ui, meta, |app, ui| {
                 ui.add_enabled_ui(enabled, |ui| {
-                    ui.vertical(|ui| {
-                        let text = crate::i18n::format(
-                            "pixels",
-                            &[("value", format!("{value:.0}").into())],
-                        );
-                        ui.label(egui::RichText::new(text).size(12.0).weak());
+                    ui.horizontal(|ui| {
                         let mut clamped = value.clamp(0.0, 200.0);
+                        let drag = egui::DragValue::new(&mut clamped)
+                            .range(0.0..=200.0)
+                            .speed(1.0)
+                            .suffix(" px");
+                        let drag_resp = ui.add(drag);
                         let slider = egui::Slider::new(&mut clamped, 0.0..=200.0)
                             .step_by(1.0)
                             .show_value(false);
-                        if ui.add_sized([200.0, 18.0], slider).changed() {
+                        let slider_resp = ui.add_sized([130.0, 18.0], slider);
+                        if drag_resp.changed() || slider_resp.changed() {
                             value = clamped;
-                            app.pending_actions
-                                .push(Action::Set(key, format!("{value:.0}")));
+                            app.edits.insert(key.into(), format!("{value:.0}"));
+                            app.flush_at = Some(Instant::now() + Duration::from_millis(250));
+                        }
+                        if drag_resp.drag_stopped()
+                            || slider_resp.drag_stopped()
+                            || drag_resp.lost_focus()
+                        {
+                            app.flush();
                         }
                     });
                 });
@@ -1092,19 +1216,18 @@ impl SettingsApp {
         let key_enabled = self.enabled(key);
         let switch_enabled = self.enabled(enabled_key);
         let is_on = self.settings.bool(enabled_key);
-        self.row(
-            ui,
-            RowMeta {
+        self.managed(ui, &[enabled_key, key], true, |app, ui| {
+            let meta = RowMeta {
                 style: Card,
                 title,
                 description,
-                key,
+                key: "",
                 enabled: key_enabled,
-            },
-            |app, ui| {
+            };
+            app.setting_row(ui, meta, |app, ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
-                    if toggle_switch(ui, is_on, switch_enabled).clicked() && switch_enabled {
+                    if toggle_switch(ui, is_on, switch_enabled) && switch_enabled {
                         app.pending_actions
                             .push(Action::Set(enabled_key, (!is_on).to_string()));
                     }
@@ -1127,8 +1250,8 @@ impl SettingsApp {
                         app.pending_actions.push(Action::Capture(key));
                     }
                 });
-            },
-        );
+            });
+        });
     }
     fn page_general(&mut self, ui: &mut egui::Ui) {
         let dark = self.dark();
@@ -1298,6 +1421,7 @@ impl SettingsApp {
                 corners: "theme.overlay.roundedCorners",
                 dimensions: &["theme.overlay.width", "theme.overlay.height"],
                 custom_key: "theme.overlay.customSize",
+                font_key: "theme.overlay.font",
                 text_size: &["theme.overlay.fontSize"],
                 offset: "theme.overlay.offset",
             },
@@ -1313,6 +1437,7 @@ impl SettingsApp {
                 corners: "theme.status.roundedCorners",
                 dimensions: &["theme.status.width", "theme.status.height"],
                 custom_key: "theme.status.customSize",
+                font_key: "theme.status.font",
                 text_size: &["theme.status.fontSize"],
                 offset: "theme.status.offset",
             },
@@ -1331,8 +1456,18 @@ impl SettingsApp {
             };
             let preview_enabled = self.settings.bool(spec.feature);
             self.toggle_group(ui, spec.feature, group_title_text, group_desc, |app, ui| {
+                if spec.status {
+                    app.toggle(
+                        ui,
+                        "theme.status.autoWidth",
+                        Child,
+                        crate::i18n::text("auto-width"),
+                        crate::i18n::text("fit-the-label-width-to-the-desktop-name"),
+                    );
+                }
                 app.overlay_size(ui, spec.dimensions, spec.custom_key);
-                app.presets(ui, spec.text_size, crate::i18n::text("text-size"));
+                app.font_picker(ui, spec.font_key);
+                app.font_size_picker(ui, spec.text_size[0]);
                 app.choice(
                     ui,
                     spec.position,
@@ -1831,11 +1966,14 @@ impl eframe::App for SettingsApp {
         self.drain_events();
         self.tick_timers(ctx);
         self.fonts.apply_if_needed(ctx);
-        let dark = self.dark();
-        let os_dark = registry::apps_dark();
+        let dark = self.cached_dark;
+        let os_dark = self.cached_os_dark;
         let theme = self.settings.get("general.theme");
         let locale = crate::i18n::locale();
-        apply_theme(ctx, dark);
+        if self.applied_dark != Some(dark) {
+            apply_theme(ctx, dark);
+            self.applied_dark = Some(dark);
+        }
         if self.caption_theme != theme
             || self.caption_locale != locale
             || self.caption_os_dark != os_dark
@@ -1893,7 +2031,13 @@ impl eframe::App for SettingsApp {
                         .frame(selected)
                         .corner_radius(egui::CornerRadius::same(6))
                         .min_size(egui::vec2(ui.available_width(), 34.0));
-                        if ui.add(btn).clicked() {
+                        let resp = ui
+                            .with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| ui.add(btn),
+                            )
+                            .inner;
+                        if resp.clicked() {
                             self.pending_actions.push(Action::Page(id));
                         }
                     }
@@ -2048,7 +2192,7 @@ fn group_title(ui: &mut egui::Ui, text: &str) {
     ui.label(egui::RichText::new(text).size(14.0).strong());
 }
 
-fn toggle_switch(ui: &mut egui::Ui, on: bool, enabled: bool) -> egui::Response {
+fn toggle_switch(ui: &mut egui::Ui, on: bool, enabled: bool) -> bool {
     let desired = egui::vec2(40.0, 20.0);
     let sense = if enabled {
         egui::Sense::click()
@@ -2056,21 +2200,35 @@ fn toggle_switch(ui: &mut egui::Ui, on: bool, enabled: bool) -> egui::Response {
         egui::Sense::hover()
     };
     let (rect, response) = ui.allocate_exact_size(desired, sense);
+    let key_toggle = enabled
+        && response.has_focus()
+        && ui.input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter));
     if ui.is_rect_visible(rect) {
         let dark = ui.visuals().dark_mode;
+        let hovered = enabled && response.hovered();
         let accent = ui.visuals().selection.bg_fill;
         let track_fill = if on {
-            if enabled {
-                accent
-            } else {
+            if !enabled {
                 accent.linear_multiply(0.45)
+            } else if hovered {
+                accent.gamma_multiply(1.12)
+            } else {
+                accent
             }
         } else if dark {
-            egui::Color32::from_rgb(58, 58, 58)
+            if hovered {
+                egui::Color32::from_rgb(72, 72, 72)
+            } else {
+                egui::Color32::from_rgb(58, 58, 58)
+            }
+        } else if hovered {
+            egui::Color32::from_rgb(206, 206, 206)
         } else {
             egui::Color32::from_rgb(220, 220, 220)
         };
-        let border = if on {
+        let border = if response.has_focus() {
+            accent
+        } else if on {
             track_fill
         } else if enabled {
             ui.visuals().weak_text_color()
@@ -2079,10 +2237,11 @@ fn toggle_switch(ui: &mut egui::Ui, on: bool, enabled: bool) -> egui::Response {
         };
         let radius = egui::CornerRadius::same(10);
         ui.painter().rect_filled(rect, radius, track_fill);
+        let stroke_w = if response.has_focus() { 2.0 } else { 1.0 };
         ui.painter().rect_stroke(
             rect,
             radius,
-            egui::Stroke::new(1.0, border),
+            egui::Stroke::new(stroke_w, border),
             egui::StrokeKind::Inside,
         );
         let knob_x = if on {
@@ -2101,10 +2260,11 @@ fn toggle_switch(ui: &mut egui::Ui, on: bool, enabled: bool) -> egui::Response {
         } else {
             ui.visuals().weak_text_color()
         };
+        let knob_r = if hovered { 6.5 } else { 6.0 };
         ui.painter()
-            .circle_filled(egui::pos2(knob_x, rect.center().y), 6.0, knob_color);
+            .circle_filled(egui::pos2(knob_x, rect.center().y), knob_r, knob_color);
     }
-    response
+    response.clicked() || key_toggle
 }
 
 pub(super) fn error_banner(ui: &mut egui::Ui, title: &str, message: &str, closable: bool) -> bool {

@@ -14,7 +14,10 @@
 * Send the active window to the previous desktop, next desktop, or desktops 1–9 using customizable keyboard shortcuts. By default you stay on the current desktop; turn on "Follow moved window" to switch along with it.
 * Choose what happens when switching past the first or last desktop: stop (default), wrap around, or create a new desktop on the right.
 * Pin or unpin the active window on all virtual desktops with a customizable shortcut (default `Ctrl + Shift + P`) or from the status label's right-click menu.
-* Optionally show the desktop count (such as `2/5 Work`) and a per-desktop colored accent bar on the always-visible desktop label and in the Settings preview.
+* Optionally show the desktop count (such as `2/5 · Work`) and a per-desktop colored accent bar on the always-visible desktop label and in the Settings preview.
+* Desktop labels now render with smooth anti-aliased rounded corners, an inset rounded accent bar, safe text padding, automatic font-size clamping at compact heights, and an optional "Fit width to text" mode.
+* Choose the font family, style (Regular, Light, Bold, Italic, Bold Italic), and custom text size directly on the Desktop overlays page, with smoother debounced sliders and numeric inputs.
+* Significantly lower idle power and memory usage by replacing per-monitor 20 Hz hover timers with one adaptive host timer, hooking foreground focus events only when enabled, lazily loading only the active language catalog, caching tray icons, and updating the status label in place.
 
 ## Changes
 * Add `it`, `ja` and `ko` Fluent catalogs (all 234 messages), declare them as MSIX resource languages, and support them in the screenshot script. Regional variants such as `it-CH`, `ja-JP` and `ko-KR` resolve to them.
@@ -34,6 +37,11 @@
 * Connect `IVirtualDesktopPinnedApps` (`4CE81583-1E4C-4632-A621-07A53543148F`, trying both legacy `B5A399E7-...` and self-CLSID via `QueryService`) in `src/platform/desktop.rs` for `is_window_pinned` and `toggle_window_pin`, reusing shared `view_for_hwnd`. Add `PinWindow`/`TogglePinWindow` hotkey action, brief switch-overlay confirmation, and a checked menu item in `status_menu` (capturing the foreground window before focusing the host).
 * Add 6 configuration defaults (91 total): `feature.desktopSwitchBoundary` (`"stop"`, `"wrap"`, `"create"`), `feature.useHotKeyToPinWindow{,.hotkey}`, `feature.showDesktopStatusOverlay.showCount`, and `theme.status.{accentBar,accentColors}`. Sync boundary navigation state into tray arrows, and render count prefixes and left-edge accent bars identically in live status overlays and the Settings preview.
 * Add 16 localization keys across all nine `.ftl` catalogs (273 messages each).
+* Render live overlays with `UpdateLayeredWindow` and a shared SDF anti-aliased premultiplied BGRA DIB pipeline (`ANTIALIASED_QUALITY`, clamped font sizes, safe horizontal padding, and inset rounded-capsule accent bars), destroy timed switch overlays on `HIDE_TIMER`, update permanent status overlays in place when monitor layout matches, register `WVDH.Overlay` once, and skip `EnumDisplayMonitors` when single-monitor.
+* Replace per-monitor 50 ms `HOVER_TIMER` polling with one host-level adaptive timer (`50 ms` active/near → `200 ms` moving → `500 ms` / `1000 ms` idle). Install the `EVENT_SYSTEM_FOREGROUND` hook only when `feature.restorePreviousWindowFocus` is enabled, filter `WM_SETTINGCHANGE` by `(dark, dpi, size)`, remove unused `InitCommonControlsEx`, avoid flashing `?` icons before initial `refresh()`, reuse loaded `combase.dll` in `HString`, and slice `GetClassNameW` by returned length.
+* Lazily parse embedded Fluent catalogs in `src/i18n.rs` / `src/i18n/catalogs.rs` instead of eagerly holding duplicate parsed copies of all nine locales. Cache tray `HICON`s and tooltips in `src/ui/tray.rs` to skip redundant redraws/`NIM_MODIFY`, and replace linear font shrinking in `rasterize()` with binary search.
+* Add `theme.status.autoWidth` (92 defaults total), multi-token font style parsing (`parse_font_spec` / `format_font_spec`), `EnumFontFamiliesExW` font picker and custom font size picker in `src/ui/settings.rs`, debounced sliders with numeric boxes, keyboard-accessible `toggle_switch`, cached theme/font/animation previews in `src/ui/tray_preview.rs`, and dark-mode styling + 128-char limit + localized validation messages in `src/ui/rename_dialog.rs`.
+* Add 12 localization keys across all nine `.ftl` catalogs (285 messages each).
 
 ## Fixes
 * Smooth uneven edges on tray numbers, initials, and arrows at Windows display scaling levels.

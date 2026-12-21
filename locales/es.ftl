@@ -278,3 +278,15 @@ desktop-accent-color = Barra de color por escritorio
 show-a-color-bar-for-each-desktop = Muestra una barra de color en el borde izquierdo para cada escritorio.
 accent-colors = Colores de acento
 comma-separated-colors-or-name-color-overrides = Colores separados por comas o reemplazos como 2=#ff5500, Work=green.
+font = Fuente
+font-style = Estilo de fuente
+font-style-regular = Normal
+font-style-light = Fina
+font-style-bold = Negrita
+font-style-italic = Cursiva
+font-style-bold-italic = Negrita cursiva
+auto-width = Ajustar ancho al texto
+fit-the-label-width-to-the-desktop-name = Ajusta automáticamente el ancho de la etiqueta al nombre del escritorio.
+desktop-name-empty = El nombre del escritorio no puede estar vacío.
+desktop-name-invalid-chars = El nombre del escritorio no puede contener caracteres de control.
+desktop-name-too-long = El nombre del escritorio es demasiado largo (máximo 128 caracteres).

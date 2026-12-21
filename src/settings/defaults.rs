@@ -31,6 +31,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("theme.status.offset", "0"),
     ("theme.status.border", "false"),
     ("theme.status.roundedCorners", "true"),
+    ("theme.status.autoWidth", "false"),
     ("theme.status.font", "Segoe UI Light"),
     ("theme.status.fontSize", "12"),
     ("theme.status.overlayBG.dark", "black"),

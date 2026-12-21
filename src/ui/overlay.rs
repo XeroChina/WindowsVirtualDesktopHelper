@@ -1,24 +1,34 @@
 use crate::{platform::wide, settings::Settings};
+use std::{
+    sync::Once,
+    time::Instant,
+};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Dwm::*, Gdi::*},
     System::LibraryLoader::GetModuleHandleW,
     UI::{HiDpi::*, WindowsAndMessaging::*},
 };
+
 /// Fades the alpha toward its goal at roughly 60 frames per second.
 const FADE_TIMER: usize = 1;
-/// Hides a timed switch overlay once its display time has elapsed.
+/// Destroys a timed switch overlay once its display time has elapsed.
 const HIDE_TIMER: usize = 2;
-/// Polls the pointer: click-through windows never receive mouse messages.
-const HOVER_TIMER: usize = 3;
-/// Pointer polling interval; fast enough to feel immediate, cheap when idle.
-const HOVER_POLL_MS: u32 = 50;
 /// Alpha change per fade frame.
 const FADE_STEP: u8 = 20;
 /// Posted to the host window when the user right-clicks an interactive status label.
 pub const STATUS_MENU: u32 = WM_APP + 40;
 /// Posted to the host window with signed desktop-switch steps in `wParam`.
 pub const STATUS_WHEEL: u32 = WM_APP + 41;
+
+const HOVER_ACTIVE_MS: u32 = 50;
+const HOVER_MOVED_MS: u32 = 200;
+const HOVER_IDLE_SHORT_MS: u32 = 500;
+const HOVER_IDLE_LONG_MS: u32 = 1000;
+const HOVER_PROXIMITY_PX: i32 = 96;
+
+static REGISTER_CLASS: Once = Once::new();
+
 /// One appearance model for real overlay windows and the Settings preview.
 pub struct Appearance {
     pub width: i32,
@@ -33,7 +43,9 @@ pub struct Appearance {
     pub opacity: u8,
     pub radius: i32,
     pub border: bool,
+    pub auto_width: bool,
 }
+
 pub fn format_status_label(
     settings: &Settings,
     current: usize,
@@ -41,11 +53,12 @@ pub fn format_status_label(
     name: &str,
 ) -> String {
     if settings.bool("feature.showDesktopStatusOverlay.showCount") && total > 0 {
-        format!("{}/{total} {name}", current + 1)
+        format!("{}/{total} · {name}", current + 1)
     } else {
         name.to_string()
     }
 }
+
 pub fn accent_color(settings: &Settings, index: usize, name: &str) -> Option<u32> {
     if !settings.bool("theme.status.accentBar") {
         return None;
@@ -73,6 +86,32 @@ pub fn accent_color(settings: &Settings, index: usize, name: &str) -> Option<u32
         .or_else(|| (!palette.is_empty()).then(|| palette[index % palette.len()]))
         .or(Some(0x00d47800))
 }
+
+fn clamped_font_px(font_size_pt: f64, height: i32, scale_f: f64) -> i32 {
+    let v_pad = (4.0 * scale_f).round().max(2.0) as i32;
+    let max_px = ((height - v_pad * 2).max(8) as f64 / 1.15)
+        .floor()
+        .max(8.0) as i32;
+    let desired = (font_size_pt * 96.0 / 72.0 * scale_f).round().max(1.0) as i32;
+    desired.min(max_px)
+}
+
+fn bar_metrics(has_accent: bool, height: i32, scale_f: f64) -> (f64, f64, f64, f64, i32, i32) {
+    let right_pad = (10.0 * scale_f).round().max(4.0) as i32;
+    if !has_accent {
+        return (0.0, 0.0, 0.0, 0.0, right_pad, right_pad);
+    }
+    let bar_x = (8.0 * scale_f).round().max(4.0);
+    let bar_w = (3.5 * scale_f).round().max(2.0);
+    let bar_gap = (8.0 * scale_f).round().max(4.0);
+    let bar_y = (6.0 * scale_f)
+        .round()
+        .max(3.0)
+        .min((height as f64 / 4.0).max(1.0));
+    let left_pad = (bar_x + bar_w + bar_gap).round() as i32;
+    (bar_x, bar_y, bar_w, bar_gap, left_pad, right_pad)
+}
+
 impl Appearance {
     pub fn new(settings: &Settings, status: bool) -> Self {
         let section = if status {
@@ -114,6 +153,7 @@ impl Appearance {
                 0
             },
             border: settings.bool(&format!("{section}.border")),
+            auto_width: status && settings.bool("theme.status.autoWidth"),
         }
     }
     pub fn for_desktop(settings: &Settings, status: bool, index: usize, name: &str) -> Self {
@@ -123,9 +163,61 @@ impl Appearance {
         }
         appearance
     }
+    pub fn measure_width(&self, label: &str, dpi: u32, height: i32, scale_f: f64) -> i32 {
+        let _ = dpi;
+        unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            if dc.is_null() {
+                return (self.width as f64 * scale_f).round() as i32;
+            }
+            let font_px = clamped_font_px(self.font_size, height, scale_f);
+            let font = super::font(&self.font, font_px, label, ANTIALIASED_QUALITY);
+            let old = SelectObject(dc, font);
+            let mut extent = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let text_w = wide(label);
+            DrawTextW(
+                dc,
+                text_w.as_ptr(),
+                (text_w.len() - 1) as i32,
+                &mut extent,
+                DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            SelectObject(dc, old);
+            DeleteObject(font);
+            DeleteDC(dc);
+            let (_, _, _, _, left_pad, right_pad) =
+                bar_metrics(self.accent.is_some(), height, scale_f);
+            let extra = (4.0 * scale_f).round() as i32;
+            extent.right + left_pad + right_pad + extra
+        }
+    }
     pub fn bounds(&self, work: RECT, dpi: u32) -> RECT {
-        let w = scale(self.width, dpi).min(work.right - work.left);
-        let h = scale(self.height, dpi).min(work.bottom - work.top);
+        let w = scale(self.width, dpi).min(work.right - work.left).max(1);
+        let h = scale(self.height, dpi).min(work.bottom - work.top).max(1);
+        let (x, y) = position(work, w, h, scale(self.offset, dpi), &self.position);
+        RECT {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        }
+    }
+    pub fn bounds_for_label(&self, work: RECT, dpi: u32, label: &str) -> RECT {
+        if !self.auto_width {
+            return self.bounds(work, dpi);
+        }
+        let scale_f = dpi as f64 / 96.0;
+        let h = scale(self.height, dpi).min(work.bottom - work.top).max(1);
+        let min_w = scale(64, dpi);
+        let max_w = (work.right - work.left).max(1);
+        let w = self
+            .measure_width(label, dpi, h, scale_f)
+            .clamp(min_w.min(max_w), max_w);
         let (x, y) = position(work, w, h, scale(self.offset, dpi), &self.position);
         RECT {
             left: x,
@@ -135,16 +227,69 @@ impl Appearance {
         }
     }
 }
-/// Rasterize the same GDI content at preview resolution; keep alpha for WinUI.
-pub fn preview_pixels(
+
+fn rounded_rect_sdf(px: f64, py: f64, left: f64, top: f64, right: f64, bottom: f64, r: f64) -> f64 {
+    let cx = (left + right) * 0.5;
+    let cy = (top + bottom) * 0.5;
+    let hx = ((right - left) * 0.5 - r).max(0.0);
+    let hy = ((bottom - top) * 0.5 - r).max(0.0);
+    let dx = (px - cx).abs() - hx;
+    let dy = (py - cy).abs() - hy;
+    dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r
+}
+
+fn rounded_rect_coverage(
+    px: f64,
+    py: f64,
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+    r: f64,
+) -> f64 {
+    let dist = rounded_rect_sdf(px, py, left, top, right, bottom, r);
+    (0.5 - dist).clamp(0.0, 1.0)
+}
+
+struct DibSurface {
+    dc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+}
+
+impl Drop for DibSurface {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.dc.is_null() {
+                if !self.old.is_null() {
+                    SelectObject(self.dc, self.old);
+                }
+                if !self.bitmap.is_null() {
+                    DeleteObject(self.bitmap);
+                }
+                DeleteDC(self.dc);
+            }
+        }
+    }
+}
+
+fn colorref_to_rgb(c: u32) -> (f64, f64, f64) {
+    ((c & 255) as f64, ((c >> 8) & 255) as f64, ((c >> 16) & 255) as f64)
+}
+
+fn render_dib(
     appearance: &Appearance,
     label: &str,
     width: i32,
     height: i32,
-    scale: f64,
-) -> Vec<u32> {
+    scale_f: f64,
+    base_alpha: u8,
+) -> Option<(DibSurface, *mut u32)> {
     unsafe {
         let dc = CreateCompatibleDC(std::ptr::null_mut());
+        if dc.is_null() {
+            return None;
+        }
         let mut info: BITMAPINFO = std::mem::zeroed();
         info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
         info.bmiHeader.biWidth = width;
@@ -165,99 +310,236 @@ pub fn preview_pixels(
                 DeleteObject(bitmap);
             }
             DeleteDC(dc);
-            return vec![0; (width * height) as usize];
+            return None;
         }
         let old = SelectObject(dc, bitmap);
-        let state = State {
-            label: label.into(),
-            fg: appearance.fg,
-            bg: appearance.bg,
-            accent: appearance.accent,
-            accent_width: if appearance.accent.is_some() {
-                (4.0 * scale).round().max(1.0) as i32
-            } else {
-                0
-            },
-            font: super::font(
-                &appearance.font,
-                (appearance.font_size * 96. / 72. * scale).round().max(1.) as i32,
-                label,
-                CLEARTYPE_QUALITY,
-            ),
-            alpha: appearance.opacity,
-            target: appearance.opacity,
-            host: std::ptr::null_mut(),
-            click_through: true,
-            hover_fade: false,
-            hovered: false,
-            wheel_scroll: false,
-            wheel_invert: false,
-            wheel_delta: 0,
-            border: appearance.border,
-            radius: (appearance.radius as f64 * scale).round() as i32,
-            stroke: scale.round().max(1.) as i32,
+        let full = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
         };
-        paint(
+        super::fill(dc, &full, appearance.bg);
+
+        let (bar_x, bar_y, bar_w, _, left_pad, right_pad) =
+            bar_metrics(appearance.accent.is_some(), height, scale_f);
+        let text_left = left_pad.min(width);
+        let text_right = (width - right_pad).max(text_left);
+        let text_rect = RECT {
+            left: text_left,
+            top: 0,
+            right: text_right,
+            bottom: height,
+        };
+        let font_px = clamped_font_px(appearance.font_size, height, scale_f);
+        let font = super::font(&appearance.font, font_px, label, ANTIALIASED_QUALITY);
+        super::text(
             dc,
-            RECT {
-                left: 0,
-                top: 0,
-                right: width,
-                bottom: height,
-            },
-            &state,
+            label,
+            text_rect,
+            appearance.fg,
+            font,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
+        DeleteObject(font);
         GdiFlush();
-        let pixels = std::slice::from_raw_parts(bits as *const u32, (width * height) as usize);
-        let radius = (state.radius as f64)
-            .min(width as f64 / 2.)
-            .min(height as f64 / 2.);
-        let result = pixels
-            .iter()
-            .enumerate()
-            .map(|(i, color)| {
-                let x = (i as i32 % width) as f64 + 0.5;
-                let y = (i as i32 / width) as f64 + 0.5;
-                let dx = (radius - x).max(x - (width as f64 - radius)).max(0.);
-                let dy = (radius - y).max(y - (height as f64 - radius)).max(0.);
-                let coverage = if radius == 0. {
-                    1.
-                } else {
-                    (radius + 0.5 - dx.hypot(dy)).clamp(0., 1.)
-                };
-                let alpha = (appearance.opacity as f64 * coverage).round() as u32;
-                let mut pixel = alpha << 24;
-                for shift in [0, 8, 16] {
-                    pixel |= (((color >> shift) & 255) * alpha / 255) << shift;
+
+        let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (width * height) as usize);
+        let wf = width as f64;
+        let hf = height as f64;
+        let radius = ((appearance.radius as f64 * scale_f).round())
+            .min(wf * 0.5)
+            .min(hf * 0.5);
+        let stroke = scale_f.round().max(1.0);
+        let (fg_r, fg_g, fg_b) = colorref_to_rgb(appearance.fg);
+        let accent_rgb = appearance.accent.map(colorref_to_rgb);
+        let bar_h = (hf - bar_y * 2.0).max(bar_w);
+        let bar_r = bar_w * 0.5;
+        let inner_r = (radius - stroke).max(0.0);
+
+        for (i, slot) in pixels.iter_mut().enumerate() {
+            let x = (i as i32 % width) as f64 + 0.5;
+            let y = (i as i32 / width) as f64 + 0.5;
+            let outer = if radius == 0.0 {
+                1.0
+            } else {
+                rounded_rect_coverage(x, y, 0.0, 0.0, wf, hf, radius)
+            };
+            if outer <= 0.0 {
+                *slot = 0;
+                continue;
+            }
+            let src = *slot;
+            let mut r = ((src >> 16) & 255) as f64;
+            let mut g = ((src >> 8) & 255) as f64;
+            let mut b = (src & 255) as f64;
+
+            if appearance.border {
+                let inner_dist =
+                    rounded_rect_sdf(x, y, stroke, stroke, wf - stroke, hf - stroke, inner_r);
+                let border_cov = (inner_dist + 0.5).clamp(0.0, 1.0);
+                if border_cov > 0.0 {
+                    r = r * (1.0 - border_cov) + fg_r * border_cov;
+                    g = g * (1.0 - border_cov) + fg_g * border_cov;
+                    b = b * (1.0 - border_cov) + fg_b * border_cov;
                 }
-                pixel
-            })
-            .collect();
-        SelectObject(dc, old);
-        DeleteObject(bitmap);
-        DeleteDC(dc);
-        result
+            }
+            if let Some((ar, ag, ab)) = accent_rgb {
+                let bar_cov =
+                    rounded_rect_coverage(x, y, bar_x, bar_y, bar_x + bar_w, bar_y + bar_h, bar_r);
+                if bar_cov > 0.0 {
+                    r = r * (1.0 - bar_cov) + ar * bar_cov;
+                    g = g * (1.0 - bar_cov) + ag * bar_cov;
+                    b = b * (1.0 - bar_cov) + ab * bar_cov;
+                }
+            }
+
+            let alpha = (base_alpha as f64 * outer).round() as u32;
+            let pr = ((r.round() as u32).min(255) * alpha / 255) << 16;
+            let pg = ((g.round() as u32).min(255) * alpha / 255) << 8;
+            let pb = (b.round() as u32).min(255) * alpha / 255;
+            *slot = (alpha << 24) | pr | pg | pb;
+        }
+        Some((DibSurface { dc, bitmap, old }, bits.cast()))
     }
 }
+
+/// Rasterize the same GDI + SDF surface at preview resolution; premultiplied BGRA.
+pub fn preview_pixels(
+    appearance: &Appearance,
+    label: &str,
+    width: i32,
+    height: i32,
+    scale_f: f64,
+) -> Vec<u32> {
+    let Some((_surface, bits)) =
+        render_dib(appearance, label, width, height, scale_f, appearance.opacity)
+    else {
+        return vec![0; (width * height) as usize];
+    };
+    unsafe { std::slice::from_raw_parts(bits, (width * height) as usize).to_vec() }
+}
+
+unsafe fn present(hwnd: HWND, s: &State) {
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: s.alpha,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    let src_pt = POINT { x: 0, y: 0 };
+    UpdateLayeredWindow(
+        hwnd,
+        std::ptr::null_mut(),
+        &s.pos,
+        &s.size,
+        s.surface.dc,
+        &src_pt,
+        0,
+        &blend,
+        ULW_ALPHA,
+    );
+}
+
+fn hover_backoff_ms(any_hovered: bool, near_overlay: bool, moved: bool, idle_ms: u128) -> u32 {
+    if any_hovered || (moved && near_overlay) {
+        HOVER_ACTIVE_MS
+    } else if moved {
+        HOVER_MOVED_MS
+    } else if idle_ms >= 10_000 {
+        HOVER_IDLE_LONG_MS
+    } else if idle_ms >= 2_000 {
+        HOVER_IDLE_SHORT_MS
+    } else {
+        HOVER_MOVED_MS
+    }
+}
+
+fn rect_near_point(r: &RECT, pt: POINT, pad: i32) -> bool {
+    pt.x >= r.left - pad && pt.x <= r.right + pad && pt.y >= r.top - pad && pt.y <= r.bottom + pad
+}
+
+type LayoutSig = (bool, bool, bool, bool, Vec<(RECT, u32)>);
 
 pub struct Overlays {
     windows: Vec<HWND>,
     host: HWND,
+    live_status: bool,
+    hover_fade: bool,
+    layout_sig: Option<LayoutSig>,
+    last_cursor: POINT,
+    last_move: Instant,
 }
+
 impl Overlays {
     pub fn new() -> Self {
         Self {
             windows: Vec::new(),
             host: std::ptr::null_mut(),
+            live_status: false,
+            hover_fade: false,
+            layout_sig: None,
+            last_cursor: POINT { x: 0, y: 0 },
+            last_move: Instant::now(),
         }
     }
     pub fn with_host(host: HWND) -> Self {
         Self {
-            windows: Vec::new(),
             host,
+            ..Self::new()
+        }
+    }
+    pub fn needs_hover_timer(&self) -> bool {
+        self.hover_fade && !self.windows.is_empty()
+    }
+    pub fn poll_hover(&mut self) -> u32 {
+        if !self.needs_hover_timer() {
+            return 0;
+        }
+        unsafe {
+            let mut cursor = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut cursor) == 0 {
+                return HOVER_IDLE_SHORT_MS;
+            }
+            let moved = cursor.x != self.last_cursor.x || cursor.y != self.last_cursor.y;
+            if moved {
+                self.last_cursor = cursor;
+                self.last_move = Instant::now();
+            }
+            let mut any_hovered = false;
+            let mut near_overlay = false;
+            for &hwnd in &self.windows {
+                if IsWindow(hwnd) == 0 {
+                    continue;
+                }
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
+                if ptr.is_null() {
+                    continue;
+                }
+                let s = &mut *ptr;
+                let hovered = s.hover_fade && PtInRect(&s.bounds, cursor) != 0;
+                if hovered {
+                    any_hovered = true;
+                } else if rect_near_point(&s.bounds, cursor, HOVER_PROXIMITY_PX) {
+                    near_overlay = true;
+                }
+                if hovered != s.hovered {
+                    s.hovered = hovered;
+                    SetTimer(hwnd, FADE_TIMER, 16, None);
+                }
+            }
+            hover_backoff_ms(
+                any_hovered,
+                near_overlay,
+                moved,
+                self.last_move.elapsed().as_millis(),
+            )
         }
     }
     pub fn clear(&mut self) {
+        self.live_status = false;
+        self.hover_fade = false;
+        self.layout_sig = None;
         for hwnd in self.windows.drain(..) {
             unsafe {
                 if IsWindow(hwnd) != 0 {
@@ -290,7 +572,6 @@ impl Overlays {
         duration: Option<u32>,
         appearance: Appearance,
     ) {
-        self.clear();
         unsafe {
             let feature = if status {
                 "feature.showDesktopStatusOverlay"
@@ -300,70 +581,125 @@ impl Overlays {
             let click_through = !status
                 || self.host.is_null()
                 || s.bool("feature.showDesktopStatusOverlay.clickThrough");
-            // Only a click-through always-visible label fades away under the pointer.
             let hover_fade =
                 status && click_through && s.bool("feature.showDesktopStatusOverlay.fadeOnHover");
             let wheel_scroll =
                 status && !click_through && s.bool("feature.showDesktopStatusOverlay.wheelScroll");
             let wheel_invert = s.bool("feature.showDesktopStatusOverlay.wheelInvert");
-            let mut cursor = POINT { x: 0, y: 0 };
-            let has_cursor = GetCursorPos(&mut cursor) != 0;
+            let all_monitors = s.bool(&format!("{feature}.showOnAllMonitors"));
             let mut monitors = Vec::<(RECT, u32)>::new();
-            EnumDisplayMonitors(
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                Some(monitor),
-                (&mut monitors as *mut Vec<(RECT, u32)>) as isize,
-            );
-            if !s.bool(&format!("{feature}.showOnAllMonitors")) {
+            if all_monitors {
+                EnumDisplayMonitors(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    Some(monitor),
+                    (&mut monitors as *mut Vec<(RECT, u32)>) as isize,
+                );
+            } else {
                 let mut info: MONITORINFO = std::mem::zeroed();
                 info.cbSize = std::mem::size_of_val(&info) as u32;
                 let m = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
                 if GetMonitorInfoW(m, &mut info) != 0 {
-                    monitors = vec![(info.rcWork, monitor_dpi(m))];
+                    monitors.push((info.rcWork, monitor_dpi(m)));
                 }
             }
-            let class = wide("WVDH.Overlay");
+
+            let sig = (
+                status,
+                click_through,
+                hover_fade,
+                wheel_scroll,
+                monitors.clone(),
+            );
+            let mut cursor = POINT { x: 0, y: 0 };
+            let has_cursor = GetCursorPos(&mut cursor) != 0;
+
+            // Update permanent status overlays in place when monitor layout matches.
+            if status
+                && duration.is_none()
+                && self.live_status
+                && self.layout_sig.as_ref() == Some(&sig)
+                && self.windows.len() == monitors.len()
+                && self.windows.iter().all(|&h| IsWindow(h) != 0)
+            {
+                let mut updated = true;
+                for (&hwnd, &(r, dpi)) in self.windows.iter().zip(&monitors) {
+                    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
+                    if ptr.is_null() {
+                        updated = false;
+                        break;
+                    }
+                    let bounds = appearance.bounds_for_label(r, dpi, label);
+                    let (w, h) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
+                    let Some((surface, _)) =
+                        render_dib(&appearance, label, w, h, dpi as f64 / 96.0, 255)
+                    else {
+                        updated = false;
+                        break;
+                    };
+                    let st = &mut *ptr;
+                    st.surface = surface;
+                    st.bounds = bounds;
+                    st.pos = POINT {
+                        x: bounds.left,
+                        y: bounds.top,
+                    };
+                    st.size = SIZE { cx: w, cy: h };
+                    st.target = appearance.opacity;
+                    st.hover_fade = hover_fade;
+                    st.wheel_invert = wheel_invert;
+                    st.hovered = hover_fade && has_cursor && PtInRect(&bounds, cursor) != 0;
+                    if st.hovered {
+                        st.alpha = 0;
+                    } else if st.alpha != st.target {
+                        st.alpha = st.target;
+                    }
+                    SetWindowTextW(hwnd, wide(label).as_ptr());
+                    present(hwnd, st);
+                }
+                if updated {
+                    self.hover_fade = hover_fade;
+                    if has_cursor {
+                        self.last_cursor = cursor;
+                    }
+                    return;
+                }
+            }
+
+            self.clear();
             let instance = GetModuleHandleW(std::ptr::null());
-            let wc = WNDCLASSW {
-                lpfnWndProc: Some(proc),
-                hInstance: instance,
-                lpszClassName: class.as_ptr(),
-                ..std::mem::zeroed()
-            };
-            RegisterClassW(&wc);
-            for (r, dpi) in monitors {
-                let bounds = appearance.bounds(r, dpi);
+            let class = wide("WVDH.Overlay");
+            REGISTER_CLASS.call_once(|| {
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(proc),
+                    hInstance: instance,
+                    lpszClassName: class.as_ptr(),
+                    ..std::mem::zeroed()
+                };
+                RegisterClassW(&wc);
+            });
+            let animate = s.bool(&format!("{feature}.animate"));
+            for (r, dpi) in &monitors {
+                let bounds = appearance.bounds_for_label(*r, *dpi, label);
                 let (x, y, w, h) = (
                     bounds.left,
                     bounds.top,
                     bounds.right - bounds.left,
                     bounds.bottom - bounds.top,
                 );
-                let animate = s.bool(&format!("{feature}.animate"));
+                let Some((surface, _)) =
+                    render_dib(&appearance, label, w, h, *dpi as f64 / 96.0, 255)
+                else {
+                    continue;
+                };
                 let target = appearance.opacity;
-                // A label recreated under the pointer (e.g. after a desktop
-                // switch) starts hidden instead of flashing in.
+                // A label recreated under the pointer starts hidden instead of flashing in.
                 let hovered = hover_fade && has_cursor && PtInRect(&bounds, cursor) != 0;
                 let state = Box::new(State {
-                    label: label.into(),
-                    fg: appearance.fg,
-                    bg: appearance.bg,
-                    accent: appearance.accent,
-                    accent_width: if appearance.accent.is_some() {
-                        scale(4, dpi).max(2)
-                    } else {
-                        0
-                    },
-                    font: super::font(
-                        &appearance.font,
-                        (appearance.font_size * dpi as f64 / 72.) as i32,
-                        label,
-                        CLEARTYPE_QUALITY,
-                    ),
-                    border: appearance.border,
-                    radius: scale(appearance.radius, dpi),
-                    stroke: scale(1, dpi).max(1),
+                    surface,
+                    bounds,
+                    pos: POINT { x, y },
+                    size: SIZE { cx: w, cy: h },
                     alpha: if animate || hovered { 0 } else { target },
                     target,
                     host: self.host,
@@ -398,9 +734,6 @@ impl Overlays {
                     drop(Box::from_raw(ptr));
                     continue;
                 }
-                super::theme(hwnd, super::dark(s));
-                // Layered windows need an explicit region: DWM rounding alone is
-                // not reliable for transparent, click-through popup windows.
                 let corner = DWMWCP_DONOTROUND;
                 DwmSetWindowAttribute(
                     hwnd,
@@ -408,20 +741,7 @@ impl Overlays {
                     (&corner as *const i32).cast(),
                     4,
                 );
-                if (*ptr).radius > 0 {
-                    let region = CreateRoundRectRgn(
-                        0,
-                        0,
-                        w + 1,
-                        h + 1,
-                        (*ptr).radius * 2,
-                        (*ptr).radius * 2,
-                    );
-                    if SetWindowRgn(hwnd, region, 0) == 0 {
-                        DeleteObject(region);
-                    }
-                }
-                SetLayeredWindowAttributes(hwnd, 0, (*ptr).alpha, LWA_ALPHA);
+                present(hwnd, &*ptr);
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 if animate && !hovered {
                     SetTimer(hwnd, FADE_TIMER, 16, None);
@@ -429,48 +749,41 @@ impl Overlays {
                 if let Some(ms) = duration.filter(|ms| *ms > 0) {
                     SetTimer(hwnd, HIDE_TIMER, ms, None);
                 }
-                if hover_fade {
-                    SetTimer(hwnd, HOVER_TIMER, HOVER_POLL_MS, None);
-                }
                 self.windows.push(hwnd);
             }
+            self.live_status = status && duration.is_none() && !self.windows.is_empty();
+            self.hover_fade = hover_fade && !self.windows.is_empty();
+            self.layout_sig = self.live_status.then_some(sig);
+            if has_cursor {
+                self.last_cursor = cursor;
+            }
+            self.last_move = Instant::now();
         }
     }
 }
+
 impl Drop for Overlays {
     fn drop(&mut self) {
         self.clear();
     }
 }
+
 struct State {
-    label: String,
-    fg: u32,
-    bg: u32,
-    accent: Option<u32>,
-    accent_width: i32,
-    font: HFONT,
+    surface: DibSurface,
+    bounds: RECT,
+    pos: POINT,
+    size: SIZE,
     alpha: u8,
     target: u8,
     host: HWND,
     click_through: bool,
-    /// Fade out completely while the pointer is over the window.
     hover_fade: bool,
-    /// Whether the pointer was over the window at the last poll.
     hovered: bool,
     wheel_scroll: bool,
     wheel_invert: bool,
     wheel_delta: i32,
-    border: bool,
-    radius: i32,
-    stroke: i32,
 }
-impl Drop for State {
-    fn drop(&mut self) {
-        unsafe {
-            DeleteObject(self.font);
-        }
-    }
-}
+
 unsafe extern "system" fn monitor(m: HMONITOR, _: HDC, _: *mut RECT, data: isize) -> i32 {
     let mut info: MONITORINFO = std::mem::zeroed();
     info.cbSize = std::mem::size_of_val(&info) as u32;
@@ -479,6 +792,7 @@ unsafe extern "system" fn monitor(m: HMONITOR, _: HDC, _: *mut RECT, data: isize
     }
     1
 }
+
 unsafe fn monitor_dpi(m: HMONITOR) -> u32 {
     let (mut x, mut y) = (96, 96);
     if GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y) < 0 {
@@ -487,9 +801,11 @@ unsafe fn monitor_dpi(m: HMONITOR) -> u32 {
         x.max(96)
     }
 }
+
 fn scale(value: i32, dpi: u32) -> i32 {
     ((value as i64 * dpi as i64 + 48) / 96) as i32
 }
+
 pub fn position(r: RECT, w: i32, h: i32, offset: i32, pos: &str) -> (i32, i32) {
     let x = if pos.ends_with("left") {
         r.left + offset
@@ -507,54 +823,6 @@ pub fn position(r: RECT, w: i32, h: i32, offset: i32, pos: &str) -> (i32, i32) {
     };
     (x.clamp(r.left, r.right - w), y.clamp(r.top, r.bottom - h))
 }
-unsafe fn paint(dc: HDC, r: RECT, s: &State) {
-    super::fill(dc, &r, s.bg);
-    if let Some(color) = s.accent {
-        if s.accent_width > 0 {
-            let bar = RECT {
-                left: 0,
-                top: 0,
-                right: s.accent_width.min(r.right),
-                bottom: r.bottom,
-            };
-            super::fill(dc, &bar, color);
-        }
-    }
-    if s.border {
-        let pen = CreatePen(PS_SOLID, s.stroke, s.fg);
-        let old_pen = SelectObject(dc, pen);
-        let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-        let inset = s.stroke / 2;
-        if s.radius > 0 {
-            RoundRect(
-                dc,
-                inset,
-                inset,
-                r.right - inset,
-                r.bottom - inset,
-                s.radius * 2,
-                s.radius * 2,
-            );
-        } else {
-            Rectangle(dc, inset, inset, r.right - inset, r.bottom - inset);
-        }
-        SelectObject(dc, old_brush);
-        SelectObject(dc, old_pen);
-        DeleteObject(pen);
-    }
-    let text_rect = RECT {
-        left: r.left + s.accent_width,
-        ..r
-    };
-    super::text(
-        dc,
-        &s.label,
-        text_rect,
-        s.fg,
-        s.font,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-    );
-}
 
 /// Move one fade frame toward the goal without overshooting it.
 fn fade_step(alpha: u8, goal: u8) -> u8 {
@@ -564,6 +832,7 @@ fn fade_step(alpha: u8, goal: u8) -> u8 {
         alpha.saturating_sub(FADE_STEP).max(goal)
     }
 }
+
 /// Convert raw WM_MOUSEWHEEL delta into signed desktop-switch steps.
 /// Scrolling up (positive delta) switches backward unless inverted.
 fn wheel_steps(acc: &mut i32, delta: i16, invert: bool) -> i32 {
@@ -577,6 +846,7 @@ fn wheel_steps(acc: &mut i32, delta: i16, invert: bool) -> i32 {
         -steps
     }
 }
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
     if msg == WM_NCCREATE {
         let cs = &*(l as *const CREATESTRUCTW);
@@ -615,42 +885,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isiz
             0
         }
         WM_ERASEBKGND => 1,
-        WM_PAINT => {
-            let s = &*ptr;
-            let mut ps = std::mem::zeroed();
-            let dc = BeginPaint(hwnd, &mut ps);
-            let mut r = std::mem::zeroed();
-            GetClientRect(hwnd, &mut r);
-            paint(dc, r, s);
-            EndPaint(hwnd, &ps);
-            0
-        }
         WM_TIMER => {
             let s = &mut *ptr;
             match w {
                 HIDE_TIMER => {
                     KillTimer(hwnd, HIDE_TIMER);
-                    ShowWindow(hwnd, SW_HIDE);
-                }
-                HOVER_TIMER => {
-                    // Compare against the window rectangle; the label stays
-                    // click-through, so the content beneath remains usable.
-                    let mut cursor = POINT { x: 0, y: 0 };
-                    let mut rect = std::mem::zeroed();
-                    let hovered = s.hover_fade
-                        && GetCursorPos(&mut cursor) != 0
-                        && GetWindowRect(hwnd, &mut rect) != 0
-                        && PtInRect(&rect, cursor) != 0;
-                    if hovered != s.hovered {
-                        s.hovered = hovered;
-                        SetTimer(hwnd, FADE_TIMER, 16, None);
-                    }
+                    DestroyWindow(hwnd);
                 }
                 _ => {
-                    // Fade toward the visible opacity, or to nothing while hovered.
                     let goal = if s.hovered { 0 } else { s.target };
                     s.alpha = fade_step(s.alpha, goal);
-                    SetLayeredWindowAttributes(hwnd, 0, s.alpha, LWA_ALPHA);
+                    present(hwnd, s);
                     if s.alpha == goal {
                         KillTimer(hwnd, FADE_TIMER);
                     }
@@ -727,7 +972,6 @@ mod tests {
             alpha = fade_step(alpha, 0);
             frames += 1;
         }
-        // About 130 ms at 16 ms per frame.
         assert_eq!(frames, 8);
     }
     #[test]
@@ -739,7 +983,7 @@ mod tests {
         };
         assert_eq!(format_status_label(&s, 1, 5, "Work"), "Work");
         s.set("feature.showDesktopStatusOverlay.showCount", "true");
-        assert_eq!(format_status_label(&s, 1, 5, "Work"), "2/5 Work");
+        assert_eq!(format_status_label(&s, 1, 5, "Work"), "2/5 · Work");
         assert_eq!(format_status_label(&s, 0, 0, "Work"), "Work");
         assert_eq!(accent_color(&s, 0, "Work"), None);
 
@@ -748,25 +992,34 @@ mod tests {
             "theme.status.accentColors",
             "#112233, #445566; 2=#ff0000, work=green, invalid",
         );
-        // Positional color wraps across the palette.
         assert_eq!(accent_color(&s, 0, "Home"), Some(0x00332211));
         assert_eq!(accent_color(&s, 2, "Home"), Some(0x00332211));
-        // Numeric (1-based) and case-insensitive name overrides take precedence.
         assert_eq!(accent_color(&s, 1, "Other"), Some(0x000000ff));
         assert_eq!(accent_color(&s, 0, "Work"), Some(0x00008000));
-        // Invalid/empty palette falls back to default blue (#0078d4).
         s.set("theme.status.accentColors", "not-a-color");
         assert_eq!(accent_color(&s, 0, "Home"), Some(0x00d47800));
 
-        // Verify preview pixels render the accent bar on the left edge.
-        s.set("theme.status.roundedCorners", "false");
+        // Verify the inset capsule accent bar renders cleanly inside rounded corners.
+        s.set("theme.status.roundedCorners", "true");
         s.set("feature.showDesktopStatusOverlay.translucent", "false");
         s.set("theme.status.accentColors", "#ff0000");
         let app = Appearance::for_desktop(&s, true, 0, "Work");
-        let pixels = preview_pixels(&app, "", 60, 20, 1.0);
-        // Win32 COLORREF is 0x00BBGGRR, DIB pixels are 0xAARRGGBB.
-        assert_eq!(pixels[10 * 60 + 1] & 0xffffff, 0xff0000);
-        assert_eq!(pixels[10 * 60 + 30] & 0xffffff, 0x000000);
+        let pixels = preview_pixels(&app, "", 80, 32, 1.0);
+        // Outer top-left corner is transparent; bar sits inset at x=8..11.5, y=6..26.
+        assert_eq!(pixels[0] >> 24, 0);
+        assert_eq!(pixels[16 * 80 + 9] & 0xffffff, 0xff0000);
+        assert_eq!(pixels[16 * 80 + 40] & 0xffffff, 0x000000);
+    }
+    #[test]
+    fn hover_backoff_and_font_clamping_behave_safely() {
+        assert_eq!(hover_backoff_ms(true, false, false, 99_000), 50);
+        assert_eq!(hover_backoff_ms(false, true, true, 0), 50);
+        assert_eq!(hover_backoff_ms(false, false, true, 0), 200);
+        assert_eq!(hover_backoff_ms(false, false, false, 500), 200);
+        assert_eq!(hover_backoff_ms(false, false, false, 3_000), 500);
+        assert_eq!(hover_backoff_ms(false, false, false, 15_000), 1000);
+        assert!(clamped_font_px(24.0, 24, 1.0) <= 16);
+        assert!(clamped_font_px(1.0, 40, 1.0) >= 1);
     }
     #[test]
     fn wheel_steps_accumulates_fractional_deltas_and_respects_invert() {

@@ -5,22 +5,44 @@ use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        LazyLock,
+        LazyLock, OnceLock,
     },
 };
 
 include!(concat!(env!("OUT_DIR"), "/locales.rs"));
 
+struct LoadedCatalog {
+    bundle: FluentBundle<FluentResource>,
+    plain: HashMap<String, String>,
+}
 struct Catalog {
     locale: String,
     name: String,
     external: bool,
-    bundle: FluentBundle<FluentResource>,
-    plain: HashMap<String, String>,
+    embedded_source: Option<&'static str>,
+    loaded: OnceLock<LoadedCatalog>,
 }
-static EMBEDDED: LazyLock<Vec<Catalog>> = LazyLock::new(catalogs::embedded);
+impl Catalog {
+    fn loaded(&self) -> &LoadedCatalog {
+        self.loaded.get_or_init(|| {
+            let source = self.embedded_source.expect("embedded catalog source");
+            catalogs::parse_loaded(&self.locale, source)
+                .expect("validated embedded catalog")
+        })
+    }
+    fn is_loaded(&self) -> bool {
+        self.loaded.get().is_some()
+    }
+}
+static ENGLISH: OnceLock<LoadedCatalog> = OnceLock::new();
 static CATALOGS: LazyLock<Vec<Catalog>> = LazyLock::new(catalogs::installed);
 static CURRENT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+fn english() -> &'static LoadedCatalog {
+    ENGLISH.get_or_init(|| {
+        catalogs::parse_loaded(SOURCES[0].0, SOURCES[0].1).expect("validated English catalog")
+    })
+}
 
 /// An explicit script takes precedence over region; never cross Chinese scripts.
 pub fn resolve(locale: &str) -> Option<&'static str> {
@@ -165,16 +187,11 @@ pub fn text(key: &str) -> &str {
     text_in(current(), key)
 }
 fn text_in(index: usize, key: &str) -> &str {
-    CATALOGS[index]
+    let loaded = CATALOGS[index].loaded();
+    loaded
         .plain
         .get(key)
-        .or_else(|| {
-            EMBEDDED
-                .iter()
-                .find(|c| c.locale == CATALOGS[index].locale)
-                .and_then(|c| c.plain.get(key))
-        })
-        .or_else(|| EMBEDDED[0].plain.get(key))
+        .or_else(|| english().plain.get(key))
         .map(String::as_str)
         .unwrap_or(key)
 }
@@ -186,15 +203,12 @@ fn format_in(index: usize, key: &str, values: &[(&str, FluentValue<'_>)]) -> Str
     for (name, value) in values {
         args.set(*name, value.clone());
     }
-    let base = EMBEDDED
-        .iter()
-        .find(|c| c.locale == CATALOGS[index].locale)
-        .unwrap_or(&EMBEDDED[0]);
-    format_bundles(
-        [&CATALOGS[index].bundle, &base.bundle, &EMBEDDED[0].bundle],
-        key,
-        &args,
-    )
+    let catalog = &CATALOGS[index];
+    if catalog.locale == SOURCES[0].0 && !catalog.external {
+        format_bundles([&catalog.loaded().bundle], key, &args)
+    } else {
+        format_bundles([&catalog.loaded().bundle, &english().bundle], key, &args)
+    }
 }
 fn format_bundles<const N: usize>(
     bundles: [&FluentBundle<FluentResource>; N],
@@ -284,11 +298,12 @@ mod tests {
                     fluent_args.set(*k, v.clone());
                 }
                 let message = CATALOGS[i]
+                    .loaded()
                     .bundle
                     .get_message(key)
                     .expect("complete catalog");
                 let mut errors = Vec::new();
-                CATALOGS[i].bundle.format_pattern(
+                CATALOGS[i].loaded().bundle.format_pattern(
                     message.value().unwrap(),
                     Some(&fluent_args),
                     &mut errors,
