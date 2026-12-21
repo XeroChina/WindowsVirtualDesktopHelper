@@ -147,7 +147,6 @@ pub struct Desktop {
     pub id: u128,
     pub name: String,
 }
-#[derive(Clone, Debug)]
 fn desktop_registry_key(id: u128) -> String {
     let hex = format!("{id:032x}");
     format!(
@@ -160,6 +159,7 @@ fn desktop_registry_key(id: u128) -> String {
         &hex[20..]
     )
 }
+#[derive(Clone, Debug)]
 pub struct Snapshot {
     pub desktops: Vec<Desktop>,
     pub current: usize,

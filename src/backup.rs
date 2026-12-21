@@ -188,19 +188,13 @@ pub fn parse_cli_args(
     let mut iter = args.into_iter().peekable();
     while let Some(arg) = iter.next() {
         if arg == "--backup-desktops" {
-            let path = iter
-                .peek()
-                .filter(|next| !next.starts_with('-'))
-                .map(|_| PathBuf::from(iter.next().unwrap()));
+            let path = iter.next_if(|next| !next.starts_with('-')).map(PathBuf::from);
             mode_backup = Some(path);
         } else if let Some(val) = arg.strip_prefix("--backup-desktops=") {
             let trimmed = val.trim();
             mode_backup = Some((!trimmed.is_empty()).then(|| PathBuf::from(trimmed)));
         } else if arg == "--restore-desktops" {
-            let path = iter
-                .peek()
-                .filter(|next| !next.starts_with('-'))
-                .map(|_| PathBuf::from(iter.next().unwrap()));
+            let path = iter.next_if(|next| !next.starts_with('-')).map(PathBuf::from);
             mode_restore = Some(path);
         } else if let Some(val) = arg.strip_prefix("--restore-desktops=") {
             let trimmed = val.trim();
